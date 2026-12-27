@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package svcframe defines the application side of the SvcFrame contract.
 package svcframe
 

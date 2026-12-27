@@ -5,11 +5,10 @@ The runtime uses only the Go standard library. It runs independently of a manage
 
 ## Install
 
-Go 1.26 or later. While the module is private, configure Git read access and
-include `github.com/andhash/svcframe-runtime` in `GOPRIVATE` before downloading.
+Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.0
+go get github.com/andhash/svcframe-runtime@v0.1.1
 ```
 
 The root package is named `svcframe`. Import `github.com/andhash/svcframe-runtime/egress`
@@ -85,3 +84,7 @@ go test -race -count=1 ./...
 ```
 
 Tests use loopback networking and a local Unix socket. No external API or database is required.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

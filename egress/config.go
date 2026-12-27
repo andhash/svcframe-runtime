@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package egress manages outbound HTTP operations independently of the agent.
 // A policy is selected per operation. An empty name leaves the caller in control.
 package egress
