@@ -15,7 +15,7 @@ own. No management agent is required.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.1
+go get github.com/andhash/svcframe-runtime@v0.1.2
 ```
 
 | Import path | Go package | Use for |

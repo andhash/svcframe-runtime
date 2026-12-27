@@ -15,7 +15,7 @@ SvcFrame Runtime помогает добавить в Go-сервис прове
 Добавьте зависимость в свой Go-модуль.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.1
+go get github.com/andhash/svcframe-runtime@v0.1.2
 ```
 
 Корневой пакет `github.com/andhash/svcframe-runtime` в коде называется
