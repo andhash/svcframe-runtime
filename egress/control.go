@@ -1,0 +1,88 @@
+package egress
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/andhash/svcframe-runtime"
+)
+
+type Update struct {
+	Revision string `json:"revision"`
+	Config   Config `json:"config"`
+}
+
+// Listen exposes only local management on a private Unix socket. The service
+// owns the settings and keeps running with its last config if the agent stops.
+func (m *Manager) Listen(ctx context.Context, path string) error {
+	if !filepath.IsAbs(path) || len(path) > 100 {
+		return errors.New("invalid egress socket path")
+	}
+	info, err := os.Stat(filepath.Dir(path))
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return errors.New("egress socket requires a private directory")
+	}
+	if st, err := os.Lstat(path); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return errors.New("egress socket path occupied")
+		}
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
+			conn.Close()
+			return errors.New("egress already running")
+		}
+		if err = os.Remove(path); err != nil {
+			return err
+		}
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	if err = os.Chmod(path, 0600); err != nil {
+		l.Close()
+		return err
+	}
+	mux := http.NewServeMux()
+	for _, method := range []string{"GET", "PUT"} {
+		mux.HandleFunc(method+" /egress", m.control)
+	}
+	srv := svcframe.Server("", mux)
+	go func() { <-ctx.Done(); srv.Close() }()
+	go srv.Serve(l)
+	return nil
+}
+func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodPut {
+		var update Update
+		err := svcframe.DecodeJSON(r.Body, &update, 64<<10)
+		if err == nil {
+			err = m.Apply(update.Revision, update.Config)
+		}
+		if err != nil {
+			status, code := 400, "invalid_egress"
+			if errors.Is(err, ErrConflict) {
+				status, code = 409, "egress_changed"
+			}
+			if errors.Is(err, ErrInUse) {
+				status, code = 409, "egress_in_use"
+			}
+			var fs *os.PathError
+			if errors.As(err, &fs) {
+				status, code = 500, "egress_storage"
+			}
+			w.WriteHeader(status)
+			json.NewEncoder(w).Encode(map[string]string{"error": code})
+			return
+		}
+	}
+	json.NewEncoder(w).Encode(m.View())
+}
