@@ -1,0 +1,136 @@
+# Manage policies over a Unix socket
+
+[README](../README.md) · [Outbound policies](egress.md) · [Control example](../examples/control/main.go)
+
+A service owns its `egress.Manager`. Use `View` and `Apply` directly from
+Go, or call `Listen` to let a local process inspect and update the same
+manager over HTTP. The service continues using its current configuration
+when the controller disconnects.
+
+## Try a live update
+
+This walkthrough uses a Unix host, Go, `curl` with Unix socket support
+and `jq`. The [example](../examples/control/main.go) serves the control API
+without making outbound requests. Start it from the repository root in
+a fresh directory.
+
+```sh
+dir=$(mktemp -d /tmp/svcframe.XXXXXX)
+printf 'socket=%s/control.sock\n' "$dir"
+go run ./examples/control "$dir"
+```
+
+Copy the printed `socket=...` assignment into a second terminal. Once
+the server logs `Listening`, read its initial state.
+
+```sh
+url=http://localhost/egress
+view=$(curl --noproxy '*' -fsS --unix-socket "$socket" "$url")
+printf '%s\n' "$view" | jq '{revision, config, local_ips}'
+```
+
+The fresh configuration has `enabled: false`. Enable a system policy using
+the revision you just read. The request keeps existing configuration
+fields and discards read-only diagnostics.
+
+```sh
+update=$(printf '%s\n' "$view" | jq '{
+  revision,
+  config: (.config | .enabled = true | .policies.catalog = {mode: "system"})
+}')
+curl --noproxy '*' -sS --unix-socket "$socket" -X PUT \
+  -H 'Content-Type: application/json' --data-binary "$update" "$url" |
+  jq '{revision, policy: .config.policies.catalog, error}'
+```
+
+The response contains a new revision and a policy with defaults filled
+in, including `deadline_ms: 8000` and `max_attempts: 1`. Send the **same**
+update again to simulate a stale editor.
+
+```sh
+curl --noproxy '*' -isS --unix-socket "$socket" -X PUT \
+  -H 'Content-Type: application/json' --data-binary "$update" "$url"
+```
+
+Expect `409 Conflict` and `{"error":"egress_changed"}`. The first update
+is still active. Press **Ctrl+C** in the first terminal, restart with
+`go run ./examples/control "$dir"` and repeat the GET. The saved policy
+and revision survive the restart. Stop the example with **Ctrl+C**.
+
+## Wire contract
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `GET /egress` | No body | `200` and the current `View` |
+| `PUT /egress` | One `Update` JSON object containing `revision` and the full `config` | `200` and the resulting `View` |
+
+Both responses use `application/json` and `Cache-Control: no-store`.
+The PUT body has a 64 KiB limit including the wrapper. Unknown struct
+fields and additional JSON values are rejected.
+
+**PUT replaces the entire configuration.** Keep the revision and config
+from the same GET. Edit that config and submit both fields. Omitted
+policies can disappear. A normalized configuration identical to the
+current one leaves its revision unchanged. Treat the revision as an opaque
+string, independent of the application's `Runtime.Revision`.
+
+| HTTP status | JSON `error` | What to check |
+| --- | --- | --- |
+| `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
+| `409` | `egress_changed` | Fetch a fresh view and reconcile your edit with the current configuration. |
+| `409` | `egress_in_use` | Move application bindings off the affected policies before removing them or disabling egress. |
+| `500` | `egress_storage` | Check the configuration directory and file permissions. The manager encountered a filesystem path error. |
+
+## Embed the manager
+
+- `egress.Open("", used)` stores settings in memory. A non-empty path
+  points to a JSON [Config](egress.md#choose-a-source-address) file.
+  A missing file starts with an empty disabled configuration. Create
+  the parent directory before saving. An invalid existing file makes
+  `Open` fail.
+- `Open` allows interfaces to come up after startup. `Apply` verifies
+  that enabled IPs are assigned locally. A bound route never silently
+  falls back to system routing.
+- `m.Apply(view.Revision, config)` checks for a stale revision
+  (`ErrConflict`) and validates a full replacement. For a changed
+  file-backed config, it writes and syncs a temporary file before renaming
+  it into place and publishing the change. The file stores only `Config`
+  and has a 64 KiB limit. Editing it externally does not reload the manager.
+- The optional `used func() []string` returns policy names referenced
+  by the application. `Apply` returns `ErrInUse` if the replacement
+  would make a non-empty reference unavailable. For concurrent binding
+  edits, call `m.GuardBindings(&mu)` once before serving and use the same
+  mutex when checking and saving a new binding. `used` runs with that
+  lock held and must not acquire it again.
+- `m.Listen(ctx, path)` starts serving in the background. Cancel `ctx`
+  to close the listener. Use an absolute socket path of at most 100
+  bytes in an existing private directory, typically mode `0700`.
+  Group and other permission bits must be zero. The socket is mode
+  `0600`. Access relies on filesystem permissions. No bearer token is
+  checked on this socket.
+
+## Diagnose an operation
+
+Read `m.View()` or `GET /egress`. A control-only example has no route
+history. Inspect the manager that actually runs the outbound requests.
+
+| Symptom | Interpretation and next step |
+| --- | --- |
+| `ErrPolicy` | Check `config.enabled` and the exact policy name. `Run` requires a name. |
+| `ErrOpen` | No eligible route was available for the first attempt. Inspect `routes[].state` and `retry_at`. Recovery probes use real traffic. |
+| `ErrBusy` | The current configuration already tracks 512 destinations. Check how the application chooses destination hosts and ports. |
+| `suppressed_retries` increases | A retry lacked a manager or destination token. Inspect retry volume and `retries_per_minute`. |
+| `egress attempt endpoint mismatch` | Match the hostname and effective port passed to `Run` and make only one `Do` call per callback. |
+| `bound egress cannot use a proxy` | Check the client's proxy function and environment for this URL. A bound route needs a direct connection. |
+
+`routes` groups attempts, successes, retries and switches by destination
+and source. `p95_ms` uses up to 128 recent samples. `active` records the
+last selected successful source per host and policy. `events` retains up
+to 100 recent transitions, including `switched`, `recovered` and
+`configuration_changed`. Events expose destination hosts and source
+addresses but omit paths, query strings, headers and bodies.
+
+After a configuration change, in-flight operations keep their old settings
+and connection pools. New operations start with fresh route state, counters
+and retry budgets. Recent events carry over. Restarting the process
+clears all in-memory diagnostics.

@@ -18,11 +18,15 @@ import (
 	"time"
 )
 
-// Options.ReplaySafe must be explicitly granted by the application. In
-// particular, an ambiguous payment result must never cause a second payment.
+// Options controls one [Manager.Run] operation. The zero value allows
+// one attempt with only the manager's concurrency limit.
 type Options struct {
+	// ReplaySafe permits retries when repeating the operation is safe even
+	// if the previous attempt reached the server.
 	ReplaySafe bool
-	Slots      chan struct{}
+	// Slots optionally limits concurrent attempts across calls. Share an
+	// initially empty buffered channel whose capacity is the desired limit.
+	Slots chan struct{}
 }
 type outcome struct {
 	reason      string
@@ -44,7 +48,11 @@ type poolKey struct {
 	connect int
 }
 
+// ErrOpen indicates that no eligible route was available for the first attempt.
 var ErrOpen = errors.New("no healthy outbound route")
+
+// ErrBusy indicates that a new destination would exceed the limit of 512
+// distinct host and port pairs in the current configuration generation.
 var ErrBusy = errors.New("too many outbound destinations")
 
 // Endpoint keys are independent of request parameters or secrets in paths.
@@ -114,8 +122,13 @@ func (a *attempt) client(base *http.Client) (*http.Client, error) {
 	return &clone, nil
 }
 
-// Do performs the single HTTP exchange in a Run attempt. Callers must consume
-// and close the response inside the callback, while the deadline is active.
+// Do performs one HTTP exchange for a [Manager.Run] attempt. Build req with
+// the callback context and the same destination. Inspect the response status,
+// read the body and close it before returning from the callback.
+//
+// A nil client selects [http.DefaultClient]. Managed requests require a
+// standard [http.Transport] without custom TLS dialers. Bound source IPs
+// require a direct connection. Outside an attempt, Do calls client.Do directly.
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	a, _ := req.Context().Value(attemptKey{}).(*attempt)
 	if a == nil {
@@ -167,8 +180,8 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// BodyError records failures after headers arrive. No raw error or URL is
-// retained in the event stream.
+// BodyError classifies a body read failure after headers arrive. Pass the
+// attempt context and return the error from the [Manager.Run] callback.
 func BodyError(ctx context.Context, err error) {
 	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil {
 		a.result = classify(err)
@@ -199,8 +212,9 @@ func classify(err error) outcome {
 	return outcome{reason: "transport"}
 }
 
-// Retry permits application-level transient failures (such as an empty page)
-// to consume the same attempt budget, without penalizing a healthy address.
+// Retry marks an otherwise unclassified application failure as transient.
+// Call it with the attempt context and return an error from the callback.
+// The same replay rules and budget apply without penalizing the address.
 func Retry(ctx context.Context) {
 	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil && a.result.reason == "" {
 		a.result = outcome{reason: "application", retry: true}
@@ -218,8 +232,14 @@ func acquire(ctx context.Context, slots chan struct{}) error {
 	}
 }
 
-// Run is the sole owner of retries. The callback must rebuild any signed
-// request anew using its supplied context on each invocation.
+// Run executes fn under the named policy for rawURL. The policy deadline
+// covers slot waits, attempts and backoff. Each invocation must build a
+// fresh request with its supplied context, including any body and signature.
+//
+// Returning nil ends the operation even for an HTTP error status. A retry
+// requires a non-nil error, a retryable outcome, ReplaySafe and available
+// budget. Report read failures with [BodyError] and transient application
+// failures with [Retry]. Let Run own the retry loop.
 func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, fn func(context.Context) error) error {
 	if m == nil {
 		return ErrPolicy

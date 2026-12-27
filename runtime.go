@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package svcframe defines the application side of the SvcFrame contract.
+// Package svcframe adds health probes, route access policies and graceful
+// shutdown to net/http services.
+//
+// Register application routes with [AccessPolicy.Register], then wrap the
+// application with [Runtime.Handler]. Use the resulting handler with your own
+// HTTP server or start a [Server] with [Serve]. Applications can also use
+// [LoadConfig] and [DecodeJSON] independently of the server.
 package svcframe
 
 import (
@@ -31,7 +37,9 @@ type Runtime struct {
 	Ready    func() bool
 }
 
-// Handler reserves the two probe endpoints and delegates all other requests to app.
+// Handler serves GET and HEAD requests for /livez and /readyz ahead of app.
+// Liveness always returns 200. Readiness returns 503 when Ready returns false.
+// Ready can be called concurrently. Its result does not gate application traffic.
 func (rt Runtime) Handler(app http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	probe := func(w http.ResponseWriter, ok bool) {
@@ -52,7 +60,8 @@ func (rt Runtime) Handler(app http.Handler) http.Handler {
 	return mux
 }
 
-// Server constructs a server with bounded header, request and idle times.
+// Server constructs an HTTP server with a 5s header read timeout, a 10s
+// read timeout and a 60s idle timeout. WriteTimeout is left unset.
 func Server(address string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second,
@@ -60,7 +69,9 @@ func Server(address string, handler http.Handler) *http.Server {
 	}
 }
 
-// Serve stops accepting traffic on cancellation and gives active requests time to finish.
+// Serve runs srv.ListenAndServe until the server stops or ctx is canceled.
+// On cancellation it allows up to timeout for shutdown. If shutdown fails,
+// Serve closes the server and returns the combined errors.
 func Serve(ctx context.Context, srv *http.Server, timeout time.Duration) error {
 	listening := make(chan error, 1)
 	go func() { listening <- srv.ListenAndServe() }()
@@ -80,8 +91,9 @@ func Serve(ctx context.Context, srv *http.Server, timeout time.Duration) error {
 	}
 }
 
-// LoadConfig loads versioned, typed JSON configuration. validate runs before
-// the caller may start serving. Other configuration sources can use the same validation.
+// LoadConfig reads one JSON value of at most 64 KiB from path using [DecodeJSON].
+// It calls validate, if non-nil, only after decoding succeeds. Check the error
+// before using the returned value.
 func LoadConfig[T any](path string, validate func(T) error) (T, error) {
 	var config T
 	file, err := os.Open(path)
@@ -116,8 +128,11 @@ func DecodeJSON(r io.Reader, target any, limit int64) error {
 type Access uint8
 
 const (
+	// Public requires EnablePublic and accepts requests without a token.
 	Public Access = iota
+	// Internal accepts either an internal or an admin token.
 	Internal
+	// Admin requires the admin token.
 	Admin
 )
 
@@ -137,7 +152,9 @@ func (p AccessPolicy) Register(mux *http.ServeMux, pattern string, access Access
 	mux.HandleFunc(pattern, p.Wrap(access, handler))
 }
 
-// Wrap applies the route policy to a handler mounted by the application.
+// Wrap returns a handler that enforces a copy of p. Disabled public handlers
+// return 404. Protected handlers return 503 when no suitable token is
+// configured and 401 when the supplied credential is missing or incorrect.
 func (p AccessPolicy) Wrap(access Access, handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if access == Public {

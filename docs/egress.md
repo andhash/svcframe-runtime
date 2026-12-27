@@ -1,0 +1,210 @@
+# Outbound HTTP policies
+
+[README](../README.md) · [Runnable Go example](../egress/example_test.go) · [Local control API](control.md)
+
+Use `github.com/andhash/svcframe-runtime/egress` when the application
+needs to choose a local source address or limit attempts across calls.
+A policy belongs to one operation. The destination URL still comes from
+the application.
+
+## Make the first request
+
+Open one manager for the service and reuse it across calls. An empty path
+keeps the settings in memory. A fresh manager starts with policies disabled.
+
+```go
+m, err := egress.Open("", nil)
+if err != nil {
+    return err
+}
+v := m.View()
+v.Config.Enabled = true
+v.Config.Policies["catalog"] = egress.Policy{Mode: "system", Attempts: 2}
+if err := m.Apply(v.Revision, v.Config); err != nil {
+    return err
+}
+```
+
+This creates a policy that lets the OS select the source IP. The following
+function uses it to fetch a small text response. The application considers
+an empty response temporary, so it asks the manager to retry within the
+same budget.
+
+```go
+package catalog
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "io"
+    "net/http"
+
+    "github.com/andhash/svcframe-runtime/egress"
+)
+
+func Fetch(ctx context.Context, m *egress.Manager, url string) ([]byte, error) {
+    var data []byte
+    opts := egress.Options{ReplaySafe: true}
+    err := m.Run(ctx, "catalog", url, opts, func(attempt context.Context) error {
+        req, err := http.NewRequestWithContext(attempt, http.MethodGet, url, nil)
+        if err != nil {
+            return err
+        }
+        resp, err := egress.Do(nil, req)
+        if err != nil {
+            return err
+        }
+        defer resp.Body.Close()
+        if resp.StatusCode != http.StatusOK {
+            return fmt.Errorf("catalog returned %s", resp.Status)
+        }
+        const limit = 1 << 20
+        body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+        if err != nil {
+            egress.BodyError(attempt, err)
+            return err
+        }
+        if len(body) > limit {
+            return errors.New("catalog exceeds 1 MiB")
+        }
+        if len(body) == 0 {
+            egress.Retry(attempt)
+            return errors.New("empty catalog")
+        }
+        data = body
+        return nil
+    })
+    if err != nil {
+        return nil, err
+    }
+    return data, nil
+}
+```
+
+**Use the callback's context.** It carries the selected route and deadline.
+Build the request, body and any signatures anew on each call. Call
+`egress.Do` once per attempt and close the response inside the callback.
+Without an attempt in the request context, `Do` delegates directly to the
+HTTP client, bypassing policy handling.
+
+`m.Names()` lists available policies in sorted order. `m.Has("")` is
+true so an application can accept an unset preference. Handle that case
+in your own code with an ordinary client. `Run` requires a named enabled
+policy, including when you want `system` routing.
+
+## Choose a source address
+
+| Mode | `addresses` in the policy | Selection | Default `max_attempts` |
+| --- | --- | --- | --- |
+| `system` | Omit or leave empty | OS routing with the transport's proxy settings | 1 |
+| `fixed` | Exactly one alias | Bind to that local IP | 1 |
+| `failover` | Two or more distinct aliases | Try eligible local IPs in list order | 2 |
+
+Binding a source IP does not configure interfaces or change OS routing.
+Use `egress.LocalIPs()` or the `local_ips` field in the
+[control API](control.md) to find addresses in the service's network
+namespace. The addresses must be able to reach the destination.
+
+This is a complete **configuration file**. Replace both illustrative IPs
+with assigned local addresses before applying it.
+
+```json
+{
+  "enabled": true,
+  "addresses": {
+    "primary": {"ip": "192.0.2.10", "enabled": true},
+    "backup": {"ip": "192.0.2.11", "enabled": true}
+  },
+  "policies": {
+    "catalog": {
+      "mode": "failover",
+      "addresses": ["primary", "backup"],
+      "deadline_ms": 4000,
+      "connect_timeout_ms": 500,
+      "max_attempts": 2
+    }
+  }
+}
+```
+
+Names must match `^[a-z][a-z0-9_-]{0,47}$`. A configuration can contain
+up to 32 unique IPs and 64 policies. Use canonical IP literals without a
+zone, port or CIDR suffix. Every referenced alias must be enabled.
+
+## Decide when to replay
+
+`Run` owns the retry loop. Leave `ReplaySafe` false for any operation
+whose repetition could duplicate a side effect. A timeout can occur
+after a server has accepted a write. The manager does not infer safety
+from the HTTP method.
+
+Check `resp.StatusCode` yourself, just as you would with `http.Client.Do`.
+Returning nil ends the operation even for an HTTP error status. For a retry,
+the callback must return an error, the outcome must be retryable and
+`ReplaySafe` must be true. The manager also needs time, an eligible
+route and budget for another attempt.
+
+| Outcome | What the manager can do on a replay-safe call |
+| --- | --- |
+| Connection refused or reset, unreachable network or host, unavailable local address, dial timeout, timeout waiting for response headers | Count a route failure. In `failover`, skip that IP for this operation and try the next eligible one. |
+| HTTP `408`, `429` or `5xx` | Retry on the same address with backoff. Respect a longer `Retry-After` delay if it fits the remaining time. |
+| Temporary DNS failure or incomplete response | Retry without changing the address. Report body read failures with `BodyError(attempt, err)` before returning the error. |
+| Temporary application failure | Call `Retry(attempt)` and return an error. This marks an otherwise unclassified outcome for a same-address retry. |
+| Certificate verification failure, ordinary `4xx` such as `401`, cancellation or an unmarked application error | Stop. |
+
+A route failure can switch the **current** operation to a backup before
+the circuit breaker opens. Later operations start at the first eligible
+address again. A successful backup is not a permanent preference.
+
+## Configure limits and recovery
+
+Zero selects the default for the request limits and policy timeouts below.
+The deadline covers slot waits, attempts and backoff. An earlier parent
+deadline still wins. Replay-safe failover can shorten an individual
+attempt to reserve time for another address.
+
+| Scope | JSON field | Default | Accepted values |
+| --- | --- | --- | --- |
+| Config | `retries_per_minute` | 60 | 1–3600 |
+| Config | `max_parallel_per_host` | 8 | 1–128 |
+| Policy | `deadline_ms` | 8000 | 50–120000 |
+| Policy | `connect_timeout_ms` | Smaller of 2000 and `deadline_ms` | 10 through `deadline_ms` |
+| Policy | `max_attempts` | 1 or 2 by mode | 1–6, including the first attempt |
+| Policy → `circuit_breaker` | `failure_threshold` | 2 | 1–100 |
+| Policy → `circuit_breaker` | `recovery_threshold` | 2 | 1–10 |
+| Policy → `circuit_breaker` | `cooldown_seconds` | 30 | 1 through `max_cooldown_seconds` |
+| Policy → `circuit_breaker` | `max_cooldown_seconds` | 1800 | `cooldown_seconds` through 86400 |
+
+Omit `circuit_breaker` for all defaults. If you override any threshold
+or cooldown, supply **all four** fields. The defaults apply to the
+all-zero breaker as a unit.
+
+- Retry tokens refill at the configured rate for the manager and at most
+  10 per minute per destination. First attempts use no retry tokens.
+- A destination is a lowercase hostname plus port. Policies share its
+  parallelism limit. Pass a shared, buffered `chan struct{}` as
+  `Options.Slots` to impose another concurrency limit across operations.
+- Route health is shared by destination and source IP. A `closed` route
+  accepts traffic. Enough link failures open the circuit for a bounded,
+  exponentially increasing cooldown with jitter. Once eligible, a
+  `half_open` route accepts one probe from live traffic at a time.
+  Successful probes separated by cooldowns close the circuit at the
+  recovery threshold. There is no background polling.
+
+## HTTP client requirements
+
+Use nil for `http.DefaultClient` or reuse a client backed by a standard
+`*http.Transport`. The manager clones the transport, replaces
+`DialContext` and pools connections by base transport, source and connect
+timeout. Custom round trippers and `DialTLS` or `DialTLSContext` hooks
+are rejected. Bound policies require direct connections and reject a
+proxy selected for the request.
+
+Use the same URL for `Run` and the request. The manager checks the
+hostname and effective port. It only follows redirects from a GET within
+the same scheme and destination, up to four redirects, subject to your
+client's `CheckRedirect`. Check the returned status for unfollowed redirects.
+
+For `ErrPolicy`, `ErrOpen`, `ErrBusy` or suppressed retries, see
+[diagnosing an operation](control.md#diagnose-an-operation).
