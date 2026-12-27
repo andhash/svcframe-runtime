@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package egress manages outbound HTTP operations independently of the agent.
-// A policy is selected per operation. An empty name leaves the caller in control.
+// Package egress manages source address selection, deadlines, retries and
+// circuit breakers for outbound HTTP requests.
+//
+// Use [Open] to create a manager and [Manager.Apply] to install policies.
+// For each operation, call [Manager.Run] with a policy name. Rebuild the
+// request with the callback context, call [Do] and close the response body
+// before returning. Replays require an explicit opt-in via [Options].
+//
+// [Manager.View] exposes a snapshot of settings and diagnostics. A service
+// can optionally expose this state over a Unix socket with [Manager.Listen].
 package egress
 
 import (
@@ -23,16 +31,26 @@ import (
 	"github.com/andhash/svcframe-runtime"
 )
 
+// Address identifies a local source IP in canonical form, without a port or zone.
 type Address struct {
 	IP      string `json:"ip"`
 	Enabled bool   `json:"enabled"`
 }
+
+// Breaker controls when a route opens and how live traffic probes recovery.
+// The zero value selects defaults of two failures, two successful probes,
+// a 30-second cooldown and a maximum cooldown of 1800 seconds. To override
+// the defaults, set all four fields.
 type Breaker struct {
 	Failure     int `json:"failure_threshold"`
 	Recovery    int `json:"recovery_threshold"`
 	Cooldown    int `json:"cooldown_seconds"`
 	MaxCooldown int `json:"max_cooldown_seconds"`
 }
+
+// Policy selects "system" (no address aliases), "fixed" (one alias) or
+// "failover" (two or more aliases in priority order). Deadline and Connect
+// are milliseconds. Attempts includes the first call.
 type Policy struct {
 	Mode      string   `json:"mode"`
 	Addresses []string `json:"addresses"`
@@ -41,6 +59,10 @@ type Policy struct {
 	Attempts  int      `json:"max_attempts"`
 	Breaker   Breaker  `json:"circuit_breaker"`
 }
+
+// Config contains all named addresses and policies for a manager.
+// Enabled must be true to use a named policy. Zero values for RetryPerMinute
+// and Parallel select 60 retries per minute and 8 concurrent attempts per host.
 type Config struct {
 	Enabled        bool               `json:"enabled"`
 	Addresses      map[string]Address `json:"addresses"`
@@ -143,8 +165,9 @@ func (c *Config) validate(local []string) error {
 	return nil
 }
 
-// Manager swaps immutable generations. Each operation retains the generation
-// it began with, including its pools and settings, until it completes.
+// Manager holds outbound policies, connection pools and route health.
+// Create one with [Open] and share it across operations. Each operation
+// keeps its original pools and settings when the configuration changes.
 type Manager struct {
 	mu       sync.Mutex
 	current  atomic.Pointer[generation]
@@ -153,10 +176,20 @@ type Manager struct {
 	bindings sync.Locker
 }
 
+// ErrConflict indicates that the supplied revision is stale. Read a fresh
+// [Manager.View] and reconcile the change before applying it again.
 var ErrConflict = errors.New("revision conflict")
+
+// ErrInUse indicates that a change would disable or remove a referenced policy.
 var ErrInUse = errors.New("policy still in use")
+
+// ErrPolicy indicates that the requested policy is unavailable or disabled.
 var ErrPolicy = errors.New("network policy unavailable")
 
+// Open loads a JSON [Config] from path. A missing file starts with an empty,
+// disabled configuration. An empty path keeps settings in memory.
+// If supplied, used returns policy names referenced by the application.
+// [Manager.Apply] checks those names before publishing a change.
 func Open(path string, used func() []string) (*Manager, error) {
 	m := &Manager{path: path, used: used}
 	c := Config{Addresses: map[string]Address{}, Policies: map[string]Policy{}}
@@ -178,6 +211,10 @@ func Open(path string, used func() []string) (*Manager, error) {
 	m.current.Store(newGeneration(c))
 	return m, nil
 }
+
+// Has reports whether name is available. The empty name is always accepted
+// as an application preference for unmanaged calls. [Manager.Run] still
+// requires a named policy.
 func (m *Manager) Has(name string) bool {
 	if name == "" {
 		return true
@@ -189,6 +226,8 @@ func (m *Manager) Has(name string) bool {
 	_, ok := g.cfg.Policies[name]
 	return ok && g.cfg.Enabled
 }
+
+// Names returns available policy names in sorted order.
 func (m *Manager) Names() []string {
 	names := []string{}
 	if m == nil {
@@ -205,13 +244,15 @@ func (m *Manager) Names() []string {
 }
 func revision(c Config) string { b, _ := json.Marshal(c); return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
-// GuardBindings shares the application's source edit lock with Apply.
+// GuardBindings makes Apply acquire the lock used to edit policy references.
 // Set once before serving requests. Normal reads and HTTP operations never
 // acquire this lock. The used callback must not re-enter it.
 func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 
-// Apply validates and commits to disk before publishing. The revision prevents
-// two browser tabs from silently overwriting one another's changes.
+// Apply replaces the entire configuration if rev matches the current revision.
+// It validates enabled addresses against [LocalIPs] and checks for policies
+// in use. A file-backed manager saves changes before publishing them.
+// In-flight operations keep the settings they started with.
 func (m *Manager) Apply(rev string, input Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

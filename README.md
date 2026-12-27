@@ -1,80 +1,95 @@
 # SvcFrame Runtime
 
-A Go library for HTTP service lifecycle, access policies and outbound HTTP failover.
-The runtime uses only the Go standard library. It runs independently of a management agent.
+[Русский](docs/ru.md) · [HTTP services](docs/http.md) · [Outbound requests](docs/egress.md) · [Local control API](docs/control.md)
+
+SvcFrame Runtime adds liveness and readiness probes, bearer-token access rules
+and graceful shutdown to a Go `net/http` service. Its optional `egress` package
+runs outbound requests with a shared deadline, bounded retries and failover
+between **local source IPs**.
+
+Both packages use only the Go standard library. You can use either one on its
+own. No management agent is required.
 
 ## Install
 
-Go 1.26 or later.
+Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
 go get github.com/andhash/svcframe-runtime@v0.1.1
 ```
 
-The root package is named `svcframe`. Import `github.com/andhash/svcframe-runtime/egress`
-for outbound network policies.
+| Import path | Go package | Use for |
+| --- | --- | --- |
+| [`github.com/andhash/svcframe-runtime`](https://pkg.go.dev/github.com/andhash/svcframe-runtime) | `svcframe` | Serving HTTP, registering routes and decoding JSON |
+| [`github.com/andhash/svcframe-runtime/egress`](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress) | `egress` | Selecting source addresses, retrying requests and inspecting route health |
 
-## Start a service
+## Try a service on loopback
+
+Run the [example service](examples/service/main.go) from the root of a
+checkout of this repository. The tokens below are for this local demo only.
+
+```sh
+SERVICE_READ_TOKEN=reader SERVICE_ADMIN_TOKEN=operator go run ./examples/service
+```
+
+In a second terminal, check the service and ask it to drain.
+
+```sh
+base=http://127.0.0.1:18080
+curl -sS "$base/readyz"
+curl -isS "$base/status"
+curl -isS -H 'Authorization: Bearer reader' "$base/status"
+curl -isS -X POST -H 'Authorization: Bearer operator' "$base/drain"
+curl -isS "$base/readyz"
+curl -isS "$base/livez"
+```
+
+The first request returns `{"ok":true,"version":"1.0.0"}`. The two
+`/status` requests return `401` without a token and `204` with the reader
+token. The admin request to `/drain` returns `204`.
+
+Now `/readyz` returns **503** while `/livez` still returns **200**.
+A load balancer can stop sending new traffic. Direct requests to the
+application still work. Press **Ctrl+C** in the first terminal to stop accepting
+connections and give active requests up to ten seconds to finish.
+
+## Add probes to an existing handler
+
+`Runtime.Handler` wraps any `http.Handler`. Keep using your own server or
+pass the wrapped handler to `svcframe.Server` and `svcframe.Serve`.
 
 ```go
-package main
+package service
 
 import (
-    "context"
-    "log"
     "net/http"
-    "os"
-    "os/signal"
-    "syscall"
-    "time"
 
     "github.com/andhash/svcframe-runtime"
 )
 
-func main() {
-    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-    defer stop()
-
-    routes := http.NewServeMux()
-    policy := svcframe.AccessPolicy{InternalToken: os.Getenv("SERVICE_READ_TOKEN")}
-    policy.Register(routes, "GET /status", svcframe.Internal, func(w http.ResponseWriter, _ *http.Request) {
-        w.WriteHeader(http.StatusNoContent)
-    })
-
-    runtime := svcframe.Runtime{
-        Version: "1.0.0",
-        Revision: os.Getenv("SVCFRAME_REVISION"),
-        Ready: func() bool { return ctx.Err() == nil },
-    }
-    server := svcframe.Server("127.0.0.1:8080", runtime.Handler(routes))
-    if err := svcframe.Serve(ctx, server, 10*time.Second); err != nil {
-        log.Fatal(err)
-    }
+func Handler(app http.Handler, ready func() bool) http.Handler {
+    rt := svcframe.Runtime{Version: "1.0.0", Ready: ready}
+    return rt.Handler(app)
 }
 ```
 
-- `GET /livez` reports process liveness. `GET /readyz` returns 503 while the readiness callback returns false.
-  Both endpoints expose the application version and optional deployment revision.
-- Public routes require `EnablePublic`. Internal routes accept an internal or admin bearer token.
-  Administrative routes require the admin token. An unconfigured protected route returns 503.
-- `LoadConfig[T]` decodes one JSON document up to 64 KiB, rejects unknown struct fields
-  and runs the supplied validation function.
+With `ready == nil`, both probes return `200` immediately. The probes sit
+outside your application's route policies. See the [HTTP guide](docs/http.md)
+for authentication, JSON validation and server timeouts.
 
-## Optional outbound policies
+## Test outbound retries locally
 
-Open a manager with `egress.Open(path, used)`. An empty path keeps settings in memory.
-The optional callback returns the names of policies currently referenced by the application.
-Use `View` to read the current revision and `Apply` to submit the full replacement configuration.
+Run the [outbound example](egress/example_test.go) from this checkout.
 
-Policies select the system default, one fixed address or a failover list of local addresses.
-For a named policy, call `Manager.Run` and construct a fresh request with the callback
-context on each attempt. Use `egress.Do` for the HTTP exchange. Enable `Options.ReplaySafe`
-only for operations that can safely be repeated. Let the manager own the retry budget.
-See [the loopback tests](egress/egress_test.go) for examples.
+```sh
+go test -v -count=1 -run '^ExampleManager_Run$' ./egress
+```
 
-On Unix, `Manager.Listen` optionally exposes `GET /egress` and `PUT /egress` on a local socket
-in a private directory (0700). The update body contains `revision` and `config`.
-A stale revision returns 409. File-backed policies survive restarts without a controller.
+A loopback server returns `503` once, then `200`. The example checks that
+one operation made exactly two requests. Replays require explicit opt-in.
+See the [outbound guide](docs/egress.md) to choose between system
+routing, a fixed source IP and failover. To change a running service's
+policies, follow the [Unix socket walkthrough](docs/control.md).
 
 ## Development
 
@@ -83,8 +98,9 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-Tests use loopback networking and a local Unix socket. No external API or database is required.
+The tests run on loopback and use a local Unix socket. The failover tests
+require both `127.0.0.1` and `::1`. No database or external provider is needed.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+[Apache License 2.0](LICENSE).

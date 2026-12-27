@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// Diagnostics intentionally exclude paths, query strings, payloads and headers.
+// Event describes a configuration or route change. It omits URL paths,
+// query strings, payloads and headers.
 type Event struct {
 	At       time.Time `json:"at"`
 	Host     string    `json:"host,omitempty"`
@@ -21,6 +22,10 @@ type Event struct {
 	Reason   string    `json:"reason"`
 	Duration int64     `json:"duration_ms,omitempty"`
 }
+
+// Route reports health for a destination and source address across policies.
+// State is "closed", "open" or "half_open". P95 is the 95th percentile of
+// up to 128 recent attempt durations in milliseconds.
 type Route struct {
 	Host      string    `json:"host"`
 	Address   string    `json:"address"`
@@ -34,11 +39,17 @@ type Route struct {
 	LastError string    `json:"last_error,omitempty"`
 	LastAt    time.Time `json:"last_at,omitzero"`
 }
+
+// Target identifies the active source address for a host and policy.
 type Target struct {
 	Host    string `json:"host"`
 	Policy  string `json:"policy"`
 	Address string `json:"address"`
 }
+
+// View is a snapshot of settings, local addresses and runtime diagnostics.
+// Events contains up to 100 recent transitions. Suppressed counts retries
+// denied by the manager or destination retry budget.
 type View struct {
 	Revision   string   `json:"revision"`
 	Config     Config   `json:"config"`
@@ -250,6 +261,9 @@ func (g *generation) finish(d *destination, l lease, policy string, b Breaker, s
 	}
 	d.active[policy] = r.Address
 }
+
+// View returns a snapshot that the caller can edit without changing live
+// settings. Pass the snapshot's Revision and edited Config to [Manager.Apply].
 func (m *Manager) View() View {
 	g := m.current.Load()
 	v := View{Revision: g.rev, Local: LocalIPs(), Routes: []Route{}, Active: []Target{}, Events: []Event{}}

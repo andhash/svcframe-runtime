@@ -15,13 +15,17 @@ import (
 	"github.com/andhash/svcframe-runtime"
 )
 
+// Update is the PUT /egress request body. Pair the revision from GET /egress
+// with the entire replacement configuration.
 type Update struct {
 	Revision string `json:"revision"`
 	Config   Config `json:"config"`
 }
 
-// Listen exposes only local management on a private Unix socket. The service
-// owns the settings and keeps running with its last config if the agent stops.
+// Listen starts serving GET and PUT /egress on a mode 0600 Unix socket and
+// returns after startup. Use an absolute path of at most 100 bytes in an
+// existing directory with no group or other permissions. Cancel ctx to stop
+// the listener. Both methods return a [View] on success. PUT takes an [Update].
 func (m *Manager) Listen(ctx context.Context, path string) error {
 	if !filepath.IsAbs(path) || len(path) > 100 {
 		return errors.New("invalid egress socket path")
