@@ -162,17 +162,31 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Entering Client.Do does not imply a write (for example, the transport
-	// may be waiting for a connection). Trace hooks can run concurrently.
+	// GetConn also fires when MaxConnsPerHost queues the request. Distinguish
+	// that wait from a new dial or an acquired connection. Trace hooks may
+	// run concurrently and the transport can start another exchange.
+	var waiting atomic.Bool
 	trace := &httptrace.ClientTrace{
-		GetConn:      func(string) { a.written.Store(false) },
+		GetConn: func(string) {
+			a.written.Store(false)
+			waiting.Store(true)
+		},
+		DNSStart:     func(httptrace.DNSStartInfo) { waiting.Store(false) },
+		ConnectStart: func(string, string) { waiting.Store(false) },
+		GotConn:      func(httptrace.GotConnInfo) { waiting.Store(false) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) { a.written.Store(info.Err == nil) },
 	}
 	resp, err := c.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err != nil {
 		a.result = classify(err)
 		if a.result.reason == "response_timeout" {
-			a.result.link = true
+			if waiting.Load() {
+				// Return the timeout to the caller without recording a route
+				// attempt or spending retry budget on a different source.
+				a.result = outcome{reason: "canceled"}
+			} else {
+				a.result.link = true
+			}
 		}
 		return resp, err
 	}
@@ -247,8 +261,9 @@ func acquire(ctx context.Context, slots chan struct{}) error {
 // covers slot waits, attempts and backoff. Each invocation must build a
 // fresh request with its supplied context, including any body and signature.
 // If the policy deadline expires while waiting for response headers after
-// a successful write, the breaker counts a route failure. Cancellation or
-// expiration of the parent context does not count against the route.
+// a successful write, the breaker counts a route failure. A timeout in the
+// transport's connection queue does not affect route health or trigger a
+// retry. Cancellation or expiration of the parent context is also neutral.
 //
 // Returning nil ends the operation even for an HTTP error status. A retry
 // requires a non-nil error, a retryable outcome, ReplaySafe and available
@@ -333,7 +348,7 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 				} else {
 					result = outcome{reason: "canceled"}
 				}
-			} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.used && (result.reason == "" || result.reason == "response_timeout") {
+			} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.written.Load() && (result.reason == "" || result.reason == "response_timeout") {
 				last = context.DeadlineExceeded
 				result = outcome{reason: "response_timeout", link: true, retry: true}
 			} else if last != nil && result.reason == "" {

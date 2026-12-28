@@ -174,6 +174,13 @@ Cancellation or expiry of the parent context does not penalize the route.
 The same applies when the policy deadline expires while waiting for a slot,
 before the request is written or while reading the body after headers.
 
+The HTTP transport can also queue requests when `MaxConnsPerHost` is
+lower than the manager's parallelism limit. If a failover attempt or
+`http.Client.Timeout` expires in that queue, `Run` returns the timeout.
+The wait leaves route counters and health unchanged and does not trigger
+a retry or a switch to another source IP. A timeout waiting for response
+headers after a successful write still counts as a route failure.
+
 | Scope | JSON field | Default | Accepted values |
 | --- | --- | --- | --- |
 | Config | `retries_per_minute` | 60 | 1–3600 |
