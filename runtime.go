@@ -7,6 +7,12 @@
 // application with [Runtime.Handler]. Use the resulting handler with your own
 // HTTP server or start a [Server] with [Serve]. Applications can also use
 // [LoadConfig] and [DecodeJSON] independently of the server.
+//
+// The optional [telemetry module] adds OpenTelemetry tracing and metrics.
+// Its [Prometheus adapter] provides a scrape handler for [AccessPolicy.Register].
+//
+// [telemetry module]: https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry
+// [Prometheus adapter]: https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry/prometheus
 package svcframe
 
 import (

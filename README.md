@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.3
+go get github.com/andhash/svcframe-runtime@v0.1.4
 ```
 
 | Import path | Go package | Use for |
@@ -94,11 +94,18 @@ policies, follow the [Unix socket walkthrough](docs/control.md).
 
 ## Metrics and tracing
 
-The optional [telemetry module](telemetry) instruments HTTP handlers,
+The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry) instruments HTTP handlers,
 outbound operations and individual attempts. It accepts OpenTelemetry
-providers and can expose a Prometheus scrape handler on a route you choose.
+providers and can expose a [Prometheus scrape handler](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry/prometheus)
+on a route you choose. Install it separately in your application.
+
+```sh
+go get github.com/andhash/svcframe-runtime/telemetry@v0.1.0
+```
+
 The [loopback example](telemetry/examples/service/main.go) returns a temporary
 error on the first outbound request, retries it and prints the trace.
+Run it from the repository root.
 
 ```sh
 cd telemetry

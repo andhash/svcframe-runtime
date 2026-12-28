@@ -16,7 +16,7 @@ Prometheus и OpenTelemetry подключаются отдельным Go-мо�
 Добавьте зависимость в свой Go-модуль.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.3
+go get github.com/andhash/svcframe-runtime@v0.1.4
 ```
 
 Корневой пакет `github.com/andhash/svcframe-runtime` в коде называется
@@ -123,7 +123,7 @@ curl -fsS -H 'Authorization: Bearer reader' http://127.0.0.1:18081/metrics
 серверу. В терминале сервиса появятся четыре спана одной трассы. Счётчик
 `svcframe_egress_attempts_total` покажет одну неудачную попытку и один
 успешный повтор. Для своего сервиса установите отдельный модуль командой
-`go get github.com/andhash/svcframe-runtime/telemetry@main` и подключите
+`go get github.com/andhash/svcframe-runtime/telemetry@v0.1.0` и подключите
 провайдеры по [руководству](telemetry.md).
 
 ## Руководства на английском

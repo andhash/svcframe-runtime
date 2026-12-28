@@ -2,7 +2,15 @@
 
 // Package telemetry instruments SvcFrame HTTP handlers and egress operations
 // with OpenTelemetry. Applications own the providers and their shutdown.
-// The prometheus subpackage exposes metrics through a private registry.
+//
+// Use [New] to connect the providers. Wrap the service with [Instrumentation.Handler]
+// and call [Instrumentation.Run] for outbound operations. Use [Do] to propagate
+// W3C Trace Context to trusted destinations. [Instrumentation.ObserveEgress]
+// collects route counts and suppressed retries from a manager.
+//
+// The [prometheus subpackage] exposes metrics through a private registry.
+//
+// [prometheus subpackage]: https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry/prometheus
 package telemetry
 
 import (

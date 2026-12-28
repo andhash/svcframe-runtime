@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package prometheus exposes OpenTelemetry metrics to Prometheus.
+//
+// Attach the reader from [New] to your meter provider and pass the provider
+// to [telemetry.New]. Register the returned HTTP handler on a protected route.
+//
+// [telemetry.New]: https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry#New
 package prometheus
 
 import (
