@@ -59,6 +59,7 @@ type View struct {
 	Events     []Event  `json:"events"`
 	Suppressed uint64   `json:"suppressed_retries"`
 }
+
 type routeState struct {
 	Route
 	failures, recoveries, trips int
@@ -67,76 +68,91 @@ type routeState struct {
 	samples                     [128]int64
 	epoch                       uint64
 }
-type destination struct {
-	slots  chan struct{}
-	routes map[string]*routeState
-	active map[string]string
-	// Limit retries per destination as well as across the process.
-	budget bucket
-}
-type bucket struct {
-	tokens float64
-	last   time.Time
-}
 
-func (b *bucket) available(now time.Time, rate int) bool {
-	capacity := float64(rate)
-	if b.last.IsZero() {
-		b.tokens = capacity
-	} else {
-		b.tokens = min(capacity, b.tokens+now.Sub(b.last).Minutes()*capacity)
-	}
-	b.last = now
-	return b.tokens >= 1
-}
-
-type generation struct {
-	cfg        Config
-	rev        string
+// Limits belong to the manager, including attempts queued or running under
+// older configurations. mu also protects the mutable maps shared by revisions.
+type managerState struct {
 	mu         sync.Mutex
-	retired    bool
-	pools      map[poolKey]*http.Transport
 	hosts      map[string]*destination
-	events     []Event
+	parallel   int
+	rate       int
 	budget     bucket
 	suppressed uint64
+	events     []Event
 }
 
-func newGeneration(c Config) *generation {
-	return &generation{cfg: c, rev: revision(c), pools: map[poolKey]*http.Transport{}, hosts: map[string]*destination{}}
+func (s *managerState) record(e Event) {
+	if len(s.events) == 100 {
+		s.events = s.events[1:]
+	}
+	s.events = append(s.events, e)
 }
-func (g *generation) record(e Event) {
-	if len(g.events) == 100 {
-		g.events = g.events[1:]
-	}
-	g.events = append(g.events, e)
+
+// Each generation keeps its own policy snapshot and transport pools. The
+// maps for a source are shared for as long as that IP remains selectable.
+// A retired operation can still use a removed source, but it cannot put the
+// source back in the current view.
+type generation struct {
+	*managerState
+	cfg     Config
+	rev     string
+	retired bool
+	pools   map[poolKey]*http.Transport
+	routes  map[string]map[string]*routeState // source IP (or "system") -> host
+	paths   map[string]policyPath
 }
-func (g *generation) target(host string) *destination {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if d := g.hosts[host]; d != nil {
-		return d
-	}
-	// User-defined provider URLs must not create an unbounded metrics map.
-	if len(g.hosts) >= 512 {
-		return nil
-	}
-	d := &destination{slots: make(chan struct{}, g.cfg.Parallel), routes: map[string]*routeState{}, active: map[string]string{}}
-	g.hosts[host] = d
-	return d
+
+type policyPath struct {
+	sources []string
+	active  map[string]string // host -> last successful source
 }
-func (g *generation) retryAllowed(d *destination) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := time.Now()
-	rate := g.cfg.RetryPerMinute
-	if !g.budget.available(now, rate) || !d.budget.available(now, min(rate, 10)) {
-		g.suppressed++
-		return false
+
+func (s *managerState) newGeneration(c Config, old *generation) *generation {
+	g := &generation{
+		managerState: s,
+		cfg:          c,
+		rev:          revision(c),
+		pools:        make(map[poolKey]*http.Transport),
+		routes:       make(map[string]map[string]*routeState),
+		paths:        make(map[string]policyPath),
 	}
-	g.budget.tokens--
-	d.budget.tokens--
-	return true
+	for name, p := range c.Policies {
+		var path policyPath
+		if p.Mode == "system" {
+			path.sources = []string{"system"}
+		}
+		for _, alias := range p.Addresses {
+			path.sources = append(path.sources, c.Addresses[alias].IP)
+		}
+		for _, ip := range path.sources {
+			if g.routes[ip] != nil {
+				continue
+			}
+			if old != nil && old.routes[ip] != nil {
+				g.routes[ip] = old.routes[ip]
+			} else {
+				g.routes[ip] = make(map[string]*routeState)
+			}
+		}
+		var prev policyPath
+		if old != nil {
+			prev = old.paths[name]
+		}
+		// Share late completions for an unchanged path. After a rebind,
+		// carry over valid selections without letting old calls undo it.
+		if slices.Equal(prev.sources, path.sources) {
+			path.active = prev.active
+		} else {
+			path.active = make(map[string]string)
+			for host, ip := range prev.active {
+				if slices.Contains(path.sources, ip) {
+					path.active[host] = ip
+				}
+			}
+		}
+		g.paths[name] = path
+	}
+	return g
 }
 
 // A lease reserves the sole recovery probe for this destination/address.
@@ -147,26 +163,18 @@ type lease struct {
 	probe bool
 }
 
-func (g *generation) pick(d *destination, host string, p Policy, skip map[string]bool) lease {
+func (g *generation) pick(host, policy string, skip map[string]bool) lease {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	names := p.Addresses
-	if p.Mode == "system" {
-		names = []string{""}
-	}
-	for _, name := range names {
-		addr := g.cfg.Addresses[name].IP
-		if name == "" {
-			addr = "system"
-		}
+	for _, addr := range g.paths[policy].sources {
 		if skip[addr] {
 			continue
 		}
-		r := d.routes[addr]
+		r := g.routes[addr][host]
 		if r == nil {
 			r = &routeState{Route: Route{Host: host, Address: addr, State: "closed"}}
-			d.routes[addr] = r
+			g.routes[addr][host] = r
 		}
 		if r.State != "closed" {
 			if r.probing || now.Before(r.Until) {
@@ -179,7 +187,8 @@ func (g *generation) pick(d *destination, host string, p Policy, skip map[string
 	}
 	return lease{}
 }
-func (g *generation) finish(d *destination, l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {
+
+func (g *generation) finish(l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now().UTC()
@@ -250,33 +259,36 @@ func (g *generation) finish(d *destination, l lease, policy string, b Breaker, s
 		r.trips = 0
 		r.epoch++
 	}
-	previous := d.active[policy]
+	path := g.paths[policy]
+	previous := path.active[r.Host]
 	// The very first request may already need the backup.
-	if p := g.cfg.Policies[policy]; previous == "" && p.Mode == "failover" {
-		previous = g.cfg.Addresses[p.Addresses[0]].IP
+	if previous == "" && len(path.sources) > 1 {
+		previous = path.sources[0]
 	}
 	if previous != "" && previous != r.Address {
 		r.Switches++
 		g.record(Event{At: now, Host: r.Host, Policy: policy, From: previous, To: r.Address, Reason: "switched"})
 	}
-	d.active[policy] = r.Address
+	path.active[r.Host] = r.Address
 }
 
 // View returns a snapshot that the caller can edit without changing live
 // settings. Pass the snapshot's Revision and edited Config to [Manager.Apply].
 func (m *Manager) View() View {
+	v := View{Local: LocalIPs(), Routes: []Route{}, Active: []Target{}, Events: []Event{}}
+	// Sample the revision and live data under the same lock as publication.
+	m.state.mu.Lock()
 	g := m.current.Load()
-	v := View{Revision: g.rev, Local: LocalIPs(), Routes: []Route{}, Active: []Target{}, Events: []Event{}}
-	// Config contains maps and slices. Never publish references to live state.
-	v.Config = cloneConfig(g.cfg)
-	g.mu.Lock()
+	v.Revision = g.rev
 	v.Suppressed = g.suppressed
 	v.Events = append(v.Events, g.events...)
-	for host, d := range g.hosts {
-		for name, addr := range d.active {
+	for name, path := range g.paths {
+		for host, addr := range path.active {
 			v.Active = append(v.Active, Target{host, name, addr})
 		}
-		for _, r := range d.routes {
+	}
+	for _, routes := range g.routes {
+		for _, r := range routes {
 			row := r.Route
 			if n := int(min(r.Attempts, 128)); n > 0 {
 				samples := r.samples
@@ -286,7 +298,8 @@ func (m *Manager) View() View {
 			v.Routes = append(v.Routes, row)
 		}
 	}
-	g.mu.Unlock()
+	m.state.mu.Unlock()
+	v.Config = cloneConfig(g.cfg)
 	sort.Slice(v.Routes, func(i, j int) bool {
 		a, b := v.Routes[i], v.Routes[j]
 		return a.Host < b.Host || a.Host == b.Host && a.Address < b.Address

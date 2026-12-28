@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package egress
+
+import (
+	"container/list"
+	"context"
+	"time"
+)
+
+// The manager's mutex protects each destination. A queued attempt owns
+// a slot as soon as its ready channel is closed, even before it resumes.
+type destination struct {
+	inFlight int
+	waiters  list.List // FIFO of chan struct{}
+	budget   bucket
+}
+
+func (d *destination) admit(limit int) {
+	for d.inFlight < limit && d.waiters.Len() > 0 {
+		ready := d.waiters.Remove(d.waiters.Front()).(chan struct{})
+		d.inFlight++
+		close(ready)
+	}
+}
+
+func (s *managerState) acquire(ctx context.Context, d *destination) error {
+	s.mu.Lock()
+	if d.inFlight < s.parallel {
+		d.inFlight++
+		s.mu.Unlock()
+		return nil
+	}
+	ready := make(chan struct{})
+	waiter := d.waiters.PushBack(ready)
+	s.mu.Unlock()
+
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		select {
+		case <-ready:
+			// Cancellation raced with a grant. Pass the slot on.
+			d.inFlight--
+			d.admit(s.parallel)
+		default:
+			d.waiters.Remove(waiter)
+		}
+		return ctx.Err()
+	}
+}
+
+func (s *managerState) release(d *destination) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.inFlight--
+	d.admit(s.parallel)
+}
+
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func (b *bucket) refill(now time.Time, rate int) {
+	capacity := float64(rate)
+	if b.last.IsZero() {
+		b.tokens = capacity
+	} else {
+		b.tokens = min(capacity, b.tokens+now.Sub(b.last).Minutes()*capacity)
+	}
+	b.last = now
+}
+
+// Account for elapsed time at the previous rate. Raising a limit must not
+// grant a new burst, and lowering it caps any accumulated credit.
+func (b *bucket) resize(now time.Time, oldRate, newRate int) {
+	if b.last.IsZero() || oldRate == newRate {
+		return
+	}
+	b.refill(now, oldRate)
+	b.tokens = min(b.tokens, float64(newRate))
+}
+
+func (s *managerState) setLimits(c Config) {
+	if c.RetryPerMinute == s.rate && c.Parallel == s.parallel {
+		return
+	}
+	now := time.Now()
+	s.budget.resize(now, s.rate, c.RetryPerMinute)
+	for _, d := range s.hosts {
+		d.budget.resize(now, min(s.rate, 10), min(c.RetryPerMinute, 10))
+		if c.Parallel > s.parallel {
+			d.admit(c.Parallel)
+		}
+	}
+	s.rate = c.RetryPerMinute
+	s.parallel = c.Parallel
+}
+
+func (s *managerState) target(host string) *destination {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d := s.hosts[host]; d != nil {
+		return d
+	}
+	// User-defined provider URLs must not create an unbounded metrics map.
+	if len(s.hosts) >= 512 {
+		return nil
+	}
+	d := &destination{}
+	s.hosts[host] = d
+	return d
+}
+
+func (s *managerState) retryAllowed(d *destination) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.budget.refill(now, s.rate)
+	d.budget.refill(now, min(s.rate, 10))
+	if s.budget.tokens < 1 || d.budget.tokens < 1 {
+		s.suppressed++
+		return false
+	}
+	s.budget.tokens--
+	d.budget.tokens--
+	return true
+}

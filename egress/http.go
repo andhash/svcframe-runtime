@@ -52,7 +52,7 @@ type poolKey struct {
 var ErrOpen = errors.New("no healthy outbound route")
 
 // ErrBusy indicates that a new destination would exceed the limit of 512
-// distinct host and port pairs in the current configuration generation.
+// distinct host and port pairs tracked by a manager.
 var ErrBusy = errors.New("too many outbound destinations")
 
 // Endpoint keys are independent of request parameters or secrets in paths.
@@ -272,18 +272,18 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 		if n > 0 && !g.retryAllowed(d) {
 			return last
 		}
-		if err := acquire(ctx, d.slots); err != nil {
+		if err := g.acquire(ctx, d); err != nil {
 			return err
 		}
 		if err := acquire(ctx, opt.Slots); err != nil {
-			<-d.slots
+			g.release(d)
 			return err
 		}
-		lease := g.pick(d, host, p, skip)
+		lease := g.pick(host, name, skip)
 		var result outcome
 		func() {
 			defer func() {
-				<-d.slots
+				g.release(d)
 				if opt.Slots != nil {
 					<-opt.Slots
 				}
@@ -295,7 +295,7 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 			a := &attempt{g: g, p: p, host: host, addr: lease.route.Address}
 			// A panic must also release the half-open probe and concurrency slots.
 			result = outcome{reason: "canceled"}
-			defer func() { g.finish(d, lease, name, p.Breaker, start, n > 0, result) }()
+			defer func() { g.finish(lease, name, p.Breaker, start, n > 0, result) }()
 			// Reserve time for a backup if the peer accepts TCP but never
 			// sends headers. Caller cancellation never counts against a route.
 			attemptCtx := ctx
@@ -338,8 +338,7 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 		}
 		// HTTP 429/5xx never authorize a switch of source address.
 		if !result.link && p.Mode == "failover" {
-			for _, alias := range p.Addresses {
-				addr := g.cfg.Addresses[alias].IP
+			for _, addr := range g.paths[name].sources {
 				if addr != lease.route.Address {
 					skip[addr] = true
 				}

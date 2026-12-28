@@ -166,12 +166,14 @@ func (c *Config) validate(local []string) error {
 }
 
 // Manager holds outbound policies, connection pools and route health.
-// Create one with [Open] and share it across operations. Each operation
-// keeps its original pools and settings when the configuration changes.
+// Create one with [Open] and share it across operations. In-flight operations
+// retain their policy and pools. Host concurrency and retry budgets are shared
+// across configuration revisions.
 type Manager struct {
-	mu       sync.Mutex
+	mu       sync.Mutex // serializes edits, including validation and file I/O
 	current  atomic.Pointer[generation]
 	path     string
+	state    managerState
 	used     func() []string
 	bindings sync.Locker
 }
@@ -208,7 +210,9 @@ func Open(path string, used func() []string) (*Manager, error) {
 	if err := c.validate(nil); err != nil {
 		return nil, err
 	}
-	m.current.Store(newGeneration(c))
+	m.state.hosts = make(map[string]*destination)
+	m.state.setLimits(c)
+	m.current.Store(m.state.newGeneration(c, nil))
 	return m, nil
 }
 
@@ -252,7 +256,9 @@ func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 // Apply replaces the entire configuration if rev matches the current revision.
 // It validates enabled addresses against [LocalIPs] and checks for policies
 // in use. A file-backed manager saves changes before publishing them.
-// In-flight operations keep the settings they started with.
+// Routes retain their health and counters while the source IP remains in use.
+// New limits apply to queued attempts and account for work already running.
+// Changing the retry rate preserves available credit up to the new capacity.
 func (m *Manager) Apply(rev string, input Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -310,16 +316,17 @@ func (m *Manager) Apply(rev string, input Config) error {
 			return err
 		}
 	}
-	next := newGeneration(c)
-	old.mu.Lock()
-	next.events = slices.Clone(old.events)
+	m.state.mu.Lock()
+	next := m.state.newGeneration(c, old)
+	m.state.setLimits(c)
 	next.record(Event{At: time.Now().UTC(), Reason: "configuration_changed"})
 	old.retired = true
 	m.current.Store(next)
+	m.state.mu.Unlock()
+	// Retired generations no longer insert pools. Close outside the state lock.
 	for _, t := range old.pools {
 		t.CloseIdleConnections()
 	}
-	old.mu.Unlock()
 	return nil
 }
 

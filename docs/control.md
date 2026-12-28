@@ -118,7 +118,7 @@ history. Inspect the manager that actually runs the outbound requests.
 | --- | --- |
 | `ErrPolicy` | Check `config.enabled` and the exact policy name. `Run` requires a name. |
 | `ErrOpen` | No eligible route was available for the first attempt. Inspect `routes[].state` and `retry_at`. Recovery probes use real traffic. |
-| `ErrBusy` | The current configuration already tracks 512 destinations. Check how the application chooses destination hosts and ports. |
+| `ErrBusy` | The manager already tracks 512 destinations. Editing policies does not free destination slots. Check how the application chooses destination hosts and ports. |
 | `suppressed_retries` increases | A retry lacked a manager or destination token. Inspect retry volume and `retries_per_minute`. |
 | `egress attempt endpoint mismatch` | Match the hostname and effective port passed to `Run` and make only one `Do` call per callback. |
 | `bound egress cannot use a proxy` | Check the client's proxy function and environment for this URL. A bound route needs a direct connection. |
@@ -130,7 +130,30 @@ to 100 recent transitions, including `switched`, `recovered` and
 `configuration_changed`. Events expose destination hosts and source
 addresses but omit paths, query strings, headers and bodies.
 
-After a configuration change, in-flight operations keep their old settings
-and connection pools. New operations start with fresh route state, counters
-and retry budgets. Recent events carry over. Restarting the process
-clears all in-memory diagnostics.
+## What survives a live update
+
+When `Apply` or `PUT /egress` changes the configuration, the manager
+publishes a new revision.
+In-flight operations keep their original policy, deadline and transport
+pools. They share the following state with new operations.
+
+- **Route health** follows the destination and actual source IP (or
+  `system`). Renaming an alias preserves the circuit, cooldown, outstanding
+  recovery probe and counters. Removing the last policy reference to a
+  source drops its routes from the current view. An IP added later starts
+  with fresh health. Active selections survive while the named policy
+  still includes the selected source.
+- **Concurrency** includes attempts admitted before the update. Lowering
+  `max_parallel_per_host` lets existing work finish and queues new attempts
+  until usage falls below the limit. Raising it admits waiting attempts
+  immediately, up to the new limit.
+- **Retry budgets** and `suppressed_retries` survive updates. Changing
+  `retries_per_minute` accounts for time elapsed at the previous rate and
+  caps remaining credit at the new capacity. Increasing the rate does not
+  grant extra tokens immediately.
+
+For example, adding a policy while a route is cooling down leaves its
+`retry_at` unchanged. The next request still needs an eligible route.
+The manager keeps its destination table and recent events across updates.
+After a process restart, a file-backed manager reloads the configured
+limits and policies. It starts with empty route history and full retry budgets.

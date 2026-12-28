@@ -58,7 +58,7 @@ func TestRouteRecovery(t *testing.T) {
 	}
 	// Expire the cooldown, then hold the first probe while 100 requests run.
 	g := m.current.Load()
-	g.hosts["example.test:443"].routes["127.0.0.1"].Until = time.Now().Add(-time.Second)
+	g.routes["127.0.0.1"]["example.test:443"].Until = time.Now().Add(-time.Second)
 	var probes atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
 	probe := func(ctx context.Context) error {

@@ -17,8 +17,8 @@ import (
 )
 
 // Use the wire format independently of the Go Update type so field renames
-// cannot silently break an already installed agent. The second PUT uses a
-// stale revision, which must leave the accepted file untouched.
+// cannot silently break an already installed agent. An unrelated policy edit
+// must preserve live route state. A stale PUT must leave the file untouched.
 func TestLocalControlContract(t *testing.T) {
 	// MkdirTemp creates a private directory and keeps the socket path short
 	// even on systems whose temporary directory already has a long name.
@@ -68,12 +68,23 @@ func TestLocalControlContract(t *testing.T) {
 	old := call("GET", "", 200)
 	update := `{"revision":"` + old + `","config":{"enabled":true,"policies":{"web":{"mode":"system"}}}}`
 	rev := call("PUT", update, 200)
+	if err := m.Run(t.Context(), "web", "https://example.test", egress.Options{}, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	change := `{"revision":"` + rev + `","config":{"enabled":true,"policies":{"web":{"mode":"system"},"other":{"mode":"system"}}}}`
+	rev = call("PUT", change, 200)
 	call("PUT", update, 409)
+	if v := m.View(); len(v.Routes) != 1 || v.Routes[0].Success != 1 || len(v.Active) != 1 || v.Active[0].Policy != "web" {
+		t.Fatal("local control update lost route state")
+	}
 	saved, err := egress.Open(file, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rev == old || !saved.Has("web") || saved.View().Revision != rev {
+	if rev == old || !saved.Has("web") || !saved.Has("other") || saved.View().Revision != rev {
 		t.Fatal("policy did not survive reload")
+	}
+	if len(saved.View().Routes) != 0 {
+		t.Fatal("process-local counters leaked into the saved configuration")
 	}
 }

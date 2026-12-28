@@ -192,6 +192,10 @@ all-zero breaker as a unit.
   Successful probes separated by cooldowns close the circuit at the
   recovery threshold. There is no background polling.
 
+Limits and route health are shared across live configuration updates.
+See [what survives a live update](control.md#what-survives-a-live-update)
+for details on queued attempts, rate changes and address replacement.
+
 ## HTTP client requirements
 
 Use nil for `http.DefaultClient` or reuse a client backed by a standard
