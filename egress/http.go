@@ -11,9 +11,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -39,7 +41,8 @@ type attempt struct {
 	p          Policy
 	host, addr string
 	result     outcome
-	sent       bool
+	used       bool
+	written    atomic.Bool
 	headers    bool
 }
 type poolKey struct {
@@ -110,6 +113,8 @@ func (a *attempt) client(base *http.Client) (*http.Client, error) {
 	clone.Transport = pooled
 	originalRedirect := base.CheckRedirect
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// The previous exchange received headers. A redirect starts a new one.
+		a.written.Store(false)
 		host, _ := endpoint(req.URL)
 		if host != a.host || len(via) >= 5 || req.URL.Scheme != via[0].URL.Scheme || via[0].Method != http.MethodGet {
 			return http.ErrUseLastResponse
@@ -138,10 +143,10 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 		return client.Do(req)
 	}
 	host, err := endpoint(req.URL)
-	if err != nil || host != a.host || a.sent {
+	if err != nil || host != a.host || a.used {
 		return nil, errors.New("egress attempt endpoint mismatch")
 	}
-	a.sent = true
+	a.used = true
 	if a.addr != "system" {
 		var tr http.RoundTripper = http.DefaultTransport
 		if client != nil && client.Transport != nil {
@@ -157,7 +162,13 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.Do(req)
+	// Entering Client.Do does not imply a write (for example, the transport
+	// may be waiting for a connection). Trace hooks can run concurrently.
+	trace := &httptrace.ClientTrace{
+		GetConn:      func(string) { a.written.Store(false) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) { a.written.Store(info.Err == nil) },
+	}
+	resp, err := c.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	if err != nil {
 		a.result = classify(err)
 		if a.result.reason == "response_timeout" {
@@ -235,6 +246,9 @@ func acquire(ctx context.Context, slots chan struct{}) error {
 // Run executes fn under the named policy for rawURL. The policy deadline
 // covers slot waits, attempts and backoff. Each invocation must build a
 // fresh request with its supplied context, including any body and signature.
+// If the policy deadline expires while waiting for response headers after
+// a successful write, the breaker counts a route failure. Cancellation or
+// expiration of the parent context does not count against the route.
 //
 // Returning nil ends the operation even for an HTTP error status. A retry
 // requires a non-nil error, a retryable outcome, ReplaySafe and available
@@ -310,10 +324,16 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 			}
 			last = fn(context.WithValue(attemptCtx, attemptKey{}, a))
 			result = a.result
-			if ctx.Err() != nil {
-				result = outcome{reason: "canceled"}
-				last = ctx.Err()
-			} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.sent && (result.reason == "" || result.reason == "response_timeout") {
+			if err := ctx.Err(); err != nil {
+				last = err
+				// The whole operation is over. Keep a real header timeout for
+				// the breaker, but never schedule a retry on an expired budget.
+				if parent.Err() == nil && a.written.Load() && !a.headers && result.reason == "response_timeout" {
+					result.retry = false
+				} else {
+					result = outcome{reason: "canceled"}
+				}
+			} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.used && (result.reason == "" || result.reason == "response_timeout") {
 				last = context.DeadlineExceeded
 				result = outcome{reason: "response_timeout", link: true, retry: true}
 			} else if last != nil && result.reason == "" {

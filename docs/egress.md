@@ -164,6 +164,16 @@ The deadline covers slot waits, attempts and backoff. An earlier parent
 deadline still wins. Replay-safe failover can shorten an individual
 attempt to reserve time for another address.
 
+If `deadline_ms` expires after the request was written and before response
+headers arrive, `Run` returns `context.DeadlineExceeded` and records a
+`response_timeout` route failure. There is no time left for a retry.
+With the default failure threshold, two consecutive such failures open
+the circuit. A subsequent call with no eligible route returns `ErrOpen`.
+
+Cancellation or expiry of the parent context does not penalize the route.
+The same applies when the policy deadline expires while waiting for a slot,
+before the request is written or while reading the body after headers.
+
 | Scope | JSON field | Default | Accepted values |
 | --- | --- | --- | --- |
 | Config | `retries_per_minute` | 60 | 1–3600 |
