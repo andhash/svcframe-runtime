@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package egress
+
+import (
+	"context"
+	"testing"
+)
+
+// Measure policy selection and accounting for one host without network I/O.
+func BenchmarkManagerRun(b *testing.B) {
+	m := fixture(b)
+	run := func() error {
+		return m.Run(b.Context(), "quotes", example, Options{}, func(context.Context) error { return nil })
+	}
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := run(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if err := run(); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+}

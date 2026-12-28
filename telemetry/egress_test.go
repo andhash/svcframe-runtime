@@ -18,7 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func manager(t *testing.T) *egress.Manager {
+func manager(t testing.TB) *egress.Manager {
 	t.Helper()
 	m, err := egress.Open("", nil)
 	if err != nil {

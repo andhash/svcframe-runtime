@@ -66,4 +66,34 @@ jobs:
         with:
           go-version: '1.27.x'
           cache: false
-      - run: bash scripts/check-api.sh
+      - name: Compare core and telemetry with their own stable releases
+        run: bash scripts/check-api.sh
+
+  quality:
+    name: Vulnerabilities, fuzzing and benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          check-latest: true
+          cache: false
+      - name: Check both modules and their tests for known vulnerabilities
+        run: |
+          GOBIN="$RUNNER_TEMP" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$RUNNER_TEMP/govulncheck" -test ./...
+          (cd telemetry && "$RUNNER_TEMP/govulncheck" -test ./...)
+      - name: Fuzz JSON, egress configuration and HTTP instrumentation
+        run: |
+          go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=5s -parallel=2 .
+          go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=5s -parallel=2 ./egress
+          (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=5s -parallel=2 .)
+      - name: Benchmark the current checkout and report allocations
+        run: |
+          export GOWORK="$RUNNER_TEMP/go.work"
+          go work init . ./telemetry
+          go test -run='^$' -bench=. -benchmem -benchtime=200ms . ./egress ./telemetry

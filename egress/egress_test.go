@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func fixture(t *testing.T) *Manager {
+func fixture(t testing.TB) *Manager {
 	t.Helper()
 	m, err := Open("", nil)
 	if err != nil {

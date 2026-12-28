@@ -54,13 +54,14 @@ func TestAccessContract(t *testing.T) {
 	p.Register(mux, "GET /internal", svcframe.Internal, ok)
 	p.Register(mux, "GET /admin", svcframe.Admin, ok)
 	p.Register(mux, "GET /disabled", svcframe.Public, ok)
+	mux.HandleFunc("GET /wrapped", p.Wrap(svcframe.Public, ok))
 	svcframe.AccessPolicy{EnablePublic: true}.Register(mux, "GET /public", svcframe.Public, ok)
 	svcframe.AccessPolicy{}.Register(mux, "GET /unconfigured", svcframe.Admin, ok)
 	for _, tc := range []struct {
 		path, token string
 		want        int
 	}{
-		{"/disabled", "", 404}, {"/public", "", 204}, {"/unconfigured", "", 503},
+		{"/disabled", "", 404}, {"/wrapped", "", 404}, {"/public", "", 204}, {"/unconfigured", "", 503},
 		{"/internal", "", 401}, {"/internal", "internal", 204}, {"/internal", "admin", 204},
 		{"/admin", "internal", 401}, {"/admin", "admin", 204},
 	} {

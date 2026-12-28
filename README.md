@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.5
+go get github.com/andhash/svcframe-runtime@v0.1.6
 ```
 
 | Import path | Go package | Use for |
@@ -135,13 +135,45 @@ to exercise it against the current checkout.
 The tests run on loopback and use a local Unix socket. The failover tests
 require both `127.0.0.1` and `::1`. No database or external provider is needed.
 
-The [API check](scripts/check-api.sh) compares public packages in the root module with
-the highest stable `vX.Y.Z` tag reachable from the first parent of `HEAD`.
-This also checks a newly tagged commit against the previous release.
+The [API check](scripts/check-api.sh) compares each module with its own
+highest stable tag reachable from the first parent of `HEAD`. The root
+module uses `vX.Y.Z` and the optional module uses `telemetry/vX.Y.Z`.
+This checks a newly tagged commit against the previous release and covers
+both `telemetry` and `telemetry/prometheus`.
 The script installs a pinned version of `apidiff` in a temporary directory.
 It rejects removed or renamed packages and incompatible exported declarations.
 Additions are allowed. Commands and `internal` packages are excluded.
 Wire formats and runtime behavior are covered separately by tests.
+
+### Vulnerability checks, fuzzing and benchmarks
+
+CI uses the latest Go 1.27 patch to run `govulncheck` on each module,
+including tests. Regular `go test` runs the fuzz seeds. CI also generates
+inputs for five seconds per target. To run longer checks locally, use
+the following commands from the repository root.
+
+```sh
+export GOWORK=off
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...
+(cd telemetry && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...)
+
+go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=30s .
+go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=30s ./egress
+(cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=30s .)
+```
+
+Benchmarks measure readiness and protected requests, serial and parallel
+egress calls, and OpenTelemetry collection with 1 and 512 destinations.
+CI logs timings and allocations without imposing a timing threshold.
+Use a temporary workspace to benchmark both modules from this checkout.
+
+```sh
+(
+  export GOWORK="$(mktemp -d)/go.work"
+  go work init . ./telemetry
+  go test -run='^$' -bench=. -benchmem -count=5 . ./egress ./telemetry
+)
+```
 
 ## License
 

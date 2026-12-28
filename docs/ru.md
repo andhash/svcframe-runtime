@@ -16,7 +16,7 @@ Prometheus и OpenTelemetry подключаются отдельным Go-мо�
 Добавьте зависимость в свой Go-модуль.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.5
+go get github.com/andhash/svcframe-runtime@v0.1.6
 ```
 
 Корневой пакет `github.com/andhash/svcframe-runtime` в коде называется
@@ -135,6 +135,7 @@ curl -fsS -H 'Authorization: Bearer reader' http://127.0.0.1:18081/metrics
 
 ## Руководства на английском
 
+- [Проверки перед релизом](../README.md#development) — совместимость API обоих модулей, `govulncheck`, фаззинг и бенчмарки.
 - [HTTP-сервис](http.md) — обработчики, авторизация, проверка JSON и остановка сервера.
 - [Исходящие запросы](egress.md) — выбор адреса, лимиты, причины повторов и восстановление связи.
 - [Управление через Unix-сокет](control.md) — чтение и обновление настроек, конфликты ревизий и диагностика.
