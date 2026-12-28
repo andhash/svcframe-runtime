@@ -1,6 +1,6 @@
 # SvcFrame Runtime
 
-[Русский](docs/ru.md) · [HTTP services](docs/http.md) · [Outbound requests](docs/egress.md) · [Local control API](docs/control.md)
+[Русский](docs/ru.md) · [HTTP services](docs/http.md) · [Outbound requests](docs/egress.md) · [Local control API](docs/control.md) · [Telemetry](docs/telemetry.md)
 
 SvcFrame Runtime adds liveness and readiness probes, bearer-token access rules
 and graceful shutdown to a Go `net/http` service. Its optional `egress` package
@@ -8,7 +8,8 @@ runs outbound requests with a shared deadline, bounded retries and failover
 between **local source IPs**.
 
 Both packages use only the Go standard library. You can use either one on its
-own. No management agent is required.
+own. No management agent is required. [Prometheus and OpenTelemetry](docs/telemetry.md)
+are available in a separate Go module.
 
 ## Install
 
@@ -91,6 +92,22 @@ See the [outbound guide](docs/egress.md) to choose between system
 routing, a fixed source IP and failover. To change a running service's
 policies, follow the [Unix socket walkthrough](docs/control.md).
 
+## Metrics and tracing
+
+The optional [telemetry module](telemetry) instruments HTTP handlers,
+outbound operations and individual attempts. It accepts OpenTelemetry
+providers and can expose a Prometheus scrape handler on a route you choose.
+The [loopback example](telemetry/examples/service/main.go) returns a temporary
+error on the first outbound request, retries it and prints the trace.
+
+```sh
+cd telemetry
+SERVICE_READ_TOKEN=reader go run ./examples/service
+```
+
+See the [telemetry guide](docs/telemetry.md) to install the module, query
+the protected endpoint and interpret the metrics.
+
 ## Development
 
 [CI](.github/workflows/ci.yml) runs vet and the race detector on Go 1.26
@@ -100,13 +117,18 @@ locally, use a checkout with full history and tags.
 ```sh
 go vet ./...
 go test -race -count=1 ./...
+(cd telemetry && go vet ./... && go test -race -count=1 ./...)
 bash scripts/check-api.sh
 ```
+
+CI also verifies that the root module has no external dependencies. It
+tests telemetry against the published core and uses a temporary Go workspace
+to exercise it against the current checkout.
 
 The tests run on loopback and use a local Unix socket. The failover tests
 require both `127.0.0.1` and `::1`. No database or external provider is needed.
 
-The [API check](scripts/check-api.sh) compares public Go packages with
+The [API check](scripts/check-api.sh) compares public packages in the root module with
 the highest stable `vX.Y.Z` tag reachable from the first parent of `HEAD`.
 This also checks a newly tagged commit against the previous release.
 The script installs a pinned version of `apidiff` in a temporary directory.
