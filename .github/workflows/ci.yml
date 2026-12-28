@@ -34,8 +34,24 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
+      - name: Check that the core module has no dependencies
+        run: |
+          modules=$(GOPROXY=off go list -m all)
+          echo "$modules"
+          test "$modules" = github.com/andhash/svcframe-runtime
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Check telemetry against the published core
+        working-directory: telemetry
+        run: |
+          go mod tidy -diff
+          go vet ./...
+          go test -count=1 ./...
+      - name: Test telemetry with the current checkout
+        run: |
+          export GOWORK="$RUNNER_TEMP/go.work"
+          go work init . ./telemetry
+          go test -race -count=1 ./telemetry/...
 
   api:
     name: Public Go API compatibility
