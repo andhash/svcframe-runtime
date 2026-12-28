@@ -93,13 +93,26 @@ policies, follow the [Unix socket walkthrough](docs/control.md).
 
 ## Development
 
+[CI](.github/workflows/ci.yml) runs vet and the race detector on Go 1.26
+and 1.27 for pull requests and pushes to `main`. To run the same checks
+locally, use a checkout with full history and tags.
+
 ```sh
 go vet ./...
 go test -race -count=1 ./...
+bash scripts/check-api.sh
 ```
 
 The tests run on loopback and use a local Unix socket. The failover tests
 require both `127.0.0.1` and `::1`. No database or external provider is needed.
+
+The [API check](scripts/check-api.sh) compares public Go packages with
+the highest stable `vX.Y.Z` tag reachable from the first parent of `HEAD`.
+This also checks a newly tagged commit against the previous release.
+The script installs a pinned version of `apidiff` in a temporary directory.
+It rejects removed or renamed packages and incompatible exported declarations.
+Additions are allowed. Commands and `internal` packages are excluded.
+Wire formats and runtime behavior are covered separately by tests.
 
 ## License
 
