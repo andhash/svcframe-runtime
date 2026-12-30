@@ -11,13 +11,16 @@ import (
 // The manager's mutex protects each destination. A queued attempt owns
 // a slot as soon as its ready channel is closed, even before it resumes.
 type destination struct {
-	inFlight int
-	waiters  list.List // FIFO of chan struct{}
-	budget   bucket
+	limit     int
+	successes int
+	epoch     uint64
+	inFlight  int
+	waiters   list.List // FIFO of chan struct{}
+	budget    bucket
 }
 
-func (d *destination) admit(limit int) {
-	for d.inFlight < limit && d.waiters.Len() > 0 {
+func (d *destination) admit() {
+	for d.inFlight < d.limit && d.waiters.Len() > 0 {
 		ready := d.waiters.Remove(d.waiters.Front()).(chan struct{})
 		d.inFlight++
 		close(ready)
@@ -26,7 +29,7 @@ func (d *destination) admit(limit int) {
 
 func (s *managerState) acquire(ctx context.Context, d *destination) error {
 	s.mu.Lock()
-	if d.inFlight < s.parallel {
+	if d.inFlight < d.limit {
 		d.inFlight++
 		s.mu.Unlock()
 		return nil
@@ -45,7 +48,7 @@ func (s *managerState) acquire(ctx context.Context, d *destination) error {
 		case <-ready:
 			// Cancellation raced with a grant. Pass the slot on.
 			d.inFlight--
-			d.admit(s.parallel)
+			d.admit()
 		default:
 			d.waiters.Remove(waiter)
 		}
@@ -57,7 +60,7 @@ func (s *managerState) release(d *destination) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d.inFlight--
-	d.admit(s.parallel)
+	d.admit()
 }
 
 type bucket struct {
@@ -85,20 +88,30 @@ func (b *bucket) resize(now time.Time, oldRate, newRate int) {
 	b.tokens = min(b.tokens, float64(newRate))
 }
 
-func (s *managerState) setLimits(c Config) {
-	if c.RetryPerMinute == s.rate && c.Parallel == s.parallel {
+func (s *managerState) setLimits(c Configuration) {
+	changed := c.Parallel != s.parallel || c.AIMD != s.aimd
+	if c.RetryPerMinute == s.rate && !changed {
 		return
 	}
 	now := time.Now()
 	s.budget.resize(now, s.rate, c.RetryPerMinute)
 	for _, d := range s.hosts {
 		d.budget.resize(now, min(s.rate, 10), min(c.RetryPerMinute, 10))
-		if c.Parallel > s.parallel {
-			d.admit(c.Parallel)
+		if changed {
+			// A new ceiling bounds a learned limit without erasing it.
+			if s.aimd.Enabled && c.AIMD.Enabled {
+				d.limit = max(c.AIMD.MinLimit, min(d.limit, c.Parallel))
+			} else {
+				d.limit = c.Parallel
+			}
+			d.epoch++
+			d.successes = 0
+			d.admit()
 		}
 	}
 	s.rate = c.RetryPerMinute
 	s.parallel = c.Parallel
+	s.aimd = c.AIMD
 }
 
 func (s *managerState) target(host string) *destination {
@@ -111,7 +124,7 @@ func (s *managerState) target(host string) *destination {
 	if len(s.hosts) >= 512 {
 		return nil
 	}
-	d := &destination{}
+	d := &destination{limit: s.parallel}
 	s.hosts[host] = d
 	return d
 }

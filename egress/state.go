@@ -75,6 +75,7 @@ type managerState struct {
 	mu         sync.Mutex
 	hosts      map[string]*destination
 	parallel   int
+	aimd       AIMDConfig
 	rate       int
 	budget     bucket
 	suppressed uint64
@@ -94,7 +95,7 @@ func (s *managerState) record(e Event) {
 // source back in the current view.
 type generation struct {
 	*managerState
-	cfg     Settings
+	cfg     Configuration
 	rev     string
 	retired bool
 	pools   map[poolKey]*http.Transport
@@ -108,7 +109,7 @@ type policyPath struct {
 	windows map[string]*sourceWindows // source IP -> per-destination windows
 }
 
-func (s *managerState) newGeneration(c Settings, old *generation) *generation {
+func (s *managerState) newGeneration(c Configuration, old *generation) *generation {
 	g := &generation{
 		managerState: s,
 		cfg:          c,
@@ -169,12 +170,14 @@ func (s *managerState) newGeneration(c Settings, old *generation) *generation {
 // A lease reserves the sole recovery probe for this destination/address.
 // Epochs prevent late completions from a previous outage closing a new circuit.
 type lease struct {
-	route *routeState
-	epoch uint64
-	probe bool
+	route      *routeState
+	epoch      uint64
+	probe      bool
+	dest       *destination
+	limitEpoch uint64
 }
 
-func (g *generation) pick(host, policy string, skip map[string]bool) lease {
+func (g *generation) pick(d *destination, host, policy string, skip map[string]bool) lease {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
@@ -194,12 +197,13 @@ func (g *generation) pick(host, policy string, skip map[string]bool) lease {
 			r.State = "half_open"
 			r.probing = true
 		}
-		return lease{r, r.epoch, r.probing}
+		return lease{route: r, epoch: r.epoch, probe: r.probing, dest: d, limitEpoch: d.epoch}
 	}
 	return lease{}
 }
 
 func (g *generation) finish(l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {
+	elapsed := time.Since(started)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	completed := time.Now()
@@ -211,6 +215,7 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 		}
 		return
 	}
+	g.observe(l, result.reason, elapsed)
 	r.samples[r.Attempts%128] = max(int64(1), now.Sub(started).Milliseconds())
 	r.Attempts++
 	r.LastAt = now
@@ -298,18 +303,22 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 
 // View returns a snapshot that the caller can edit without changing live
 // settings. Pass the snapshot's Revision and edited Config to [Manager.Apply].
-// Use [Manager.Settings] to inspect or edit optional failure windows.
+// Use [Manager.Configuration] for failure windows and AIMD settings and
+// [Manager.AdaptiveLimits] for live destination limits.
 func (m *Manager) View() View {
-	v, _ := m.view()
-	return v
+	return m.view(nil)
 }
 
-func (m *Manager) view() (View, map[string]FailureWindow) {
+func (m *Manager) view(extra *controlView) View {
 	v := View{Local: LocalIPs(), Routes: []Route{}, Active: []Target{}, Events: []Event{}}
 	// Sample the revision and live data under the same lock as publication.
 	m.state.mu.Lock()
 	g := m.current.Load()
 	v.Revision = g.rev
+	if extra != nil {
+		extra.Config = g.cfg
+		extra.AdaptiveLimits = g.adaptiveLimits()
+	}
 	v.Suppressed = g.suppressed
 	v.Events = append(v.Events, g.events...)
 	for name, path := range g.paths {
@@ -338,5 +347,5 @@ func (m *Manager) view() (View, map[string]FailureWindow) {
 		a, b := v.Active[i], v.Active[j]
 		return a.Host < b.Host || a.Host == b.Host && a.Policy < b.Policy
 	})
-	return v, g.cfg.FailureWindows
+	return v
 }

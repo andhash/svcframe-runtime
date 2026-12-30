@@ -11,6 +11,7 @@ import (
 // Validation fills in defaults. A saved policy must still validate and
 // have the same revision after a reload.
 func FuzzConfig(f *testing.F) {
+	f.Add([]byte(`{"aimd":{"enabled":true,"min_limit":2,"success_threshold":5,"decrease_percent":25,"target_latency_ms":500}}`))
 	f.Add([]byte(`{"policies":{"api":{"mode":"system"}},"failure_windows":{"api":{"size":100,"seconds":30,"min_samples":20,"failure_percent":50}}}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"enabled":true,"policies":{"api":{"mode":"system","deadline_ms":50}}}`))
@@ -20,7 +21,7 @@ func FuzzConfig(f *testing.F) {
 		if len(data) > 64<<10 {
 			return
 		}
-		var c Settings
+		var c Configuration
 		if json.Unmarshal(data, &c) != nil || c.validate(nil) != nil {
 			return
 		}
@@ -33,7 +34,7 @@ func FuzzConfig(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var next Settings
+		var next Configuration
 		if err = json.Unmarshal(raw, &next); err != nil {
 			t.Fatal(err)
 		}
@@ -42,6 +43,50 @@ func FuzzConfig(f *testing.F) {
 		}
 		if revision(c) != revision(next) {
 			t.Fatal("normalization changed the revision on reload")
+		}
+	})
+}
+
+// Check bounds, rounding, credit and stale feedback across arbitrary waves.
+func FuzzAIMD(f *testing.F) {
+	f.Add([]byte{7, 0, 1, 49, 1, 0, 0, 2, 3, 1, 1, 0, 0})
+	f.Add([]byte{127, 2, 0, 0, 1, 3, 0, 1, 0, 2})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 5 || len(data) > 1024 {
+			return
+		}
+		maxLimit := 1 + int(data[0])%128
+		a := AIMDConfig{Enabled: true, MinLimit: 1 + int(data[1])%maxLimit, SuccessThreshold: 1 + int(data[2])%20, DecreasePercent: 1 + int(data[3])%99}
+		s := managerState{parallel: maxLimit, aimd: a}
+		d := destination{limit: maxLimit}
+		want, credit := maxLimit, 0
+		for i, b := range data[4:] {
+			l := lease{dest: &d, limitEpoch: d.epoch}
+			reason := ""
+			switch b % 4 {
+			case 0:
+				if want < maxLimit {
+					credit++
+					if credit == a.SuccessThreshold {
+						want++
+						credit = 0
+					}
+				}
+			case 1:
+				reason = "http_429"
+				// Round the amount to remove up to a whole slot.
+				want = max(a.MinLimit, want-(want*a.DecreasePercent+99)/100)
+				credit = 0
+			case 2:
+				reason = "application"
+			case 3:
+				l.limitEpoch--
+				reason = "response_timeout"
+			}
+			s.observe(l, reason, 0)
+			if d.limit != want || d.successes != credit {
+				t.Fatalf("step %d: limit=%d credit=%d, want %d and %d", i, d.limit, d.successes, want, credit)
+			}
 		}
 	})
 }

@@ -213,6 +213,69 @@ Limits and route health are shared across live configuration updates.
 See [what survives a live update](control.md#what-survives-a-live-update)
 for details on queued attempts, rate changes and address replacement.
 
+## Adaptive concurrency
+
+The default is a fixed `max_parallel_per_host`. Enable additive increase
+and multiplicative decrease (AIMD) to reduce concurrency when a destination
+is overloaded and restore it gradually as requests succeed. One rule
+applies to the manager. Each host and port learns its own limit across
+policies, source IPs and retries.
+
+```json
+{
+  "enabled": true,
+  "policies": {"catalog": {"mode": "system"}},
+  "max_parallel_per_host": 8,
+  "aimd": {"enabled": true, "success_threshold": 2, "target_latency_ms": 500}
+}
+```
+
+The limit starts at eight. A `429` reduces it to four. Two successful
+attempts taking at most 500 ms each raise it to five. A subsequent `503`
+reduces it to two. Requests already admitted can finish. The FIFO queue
+resumes when there is room.
+
+| Field under `aimd` | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Enable adaptation for all destinations |
+| `min_limit` | 1 | Floor from 1 through `max_parallel_per_host` |
+| `success_threshold` | 10 | Successful attempts per extra slot, 1–10000 |
+| `decrease_percent` | 50 | Percentage removed on overload, 1–99. Round the remaining limit down |
+| `target_latency_ms` | 0 | Optional threshold for slow successes, 1–120000 ms. Zero disables it |
+
+Zero selects the default for each numeric field. Each completed attempt
+can affect the limit independently of the retry decision.
+
+- HTTP `408`, `429`, `503` and `504`, connect and response timeouts, and
+  successes slower than the optional threshold reduce the limit and clear
+  the success count. A reduction discards further feedback from attempts
+  already running, so one burst of timeouts cuts the limit once.
+- A success within the target counts toward the next increase. The timer
+  covers the callback, including HTTP transport and body processing. It
+  excludes the manager's queue, `Options.Slots` wait and retry backoff.
+- Other results leave the limit and success count unchanged. These include
+  application failures, caller cancellation and timeouts waiting for a
+  connection in `net/http`. HTTP overload responses affect concurrency
+  independently of route health and do not trigger IP rotation.
+
+To enable the same rule on an existing manager in Go, use
+[Manager.ApplyConfiguration](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.ApplyConfiguration).
+
+```go
+rev, c := m.Configuration()
+c.Parallel = 8
+c.AIMD = egress.AIMDConfig{Enabled: true, SuccessThreshold: 2, TargetLatencyMS: 500}
+if err := m.ApplyConfiguration(rev, c); err != nil {
+    return err
+}
+```
+
+Inspect `m.AdaptiveLimits()` or `adaptive_limits` in [GET /egress](control.md#wire-contract)
+for each host's limit, admitted attempts and queue depth. Only configuration
+changes affect the revision. To restore fixed limits, apply a fresh snapshot
+with `c.AIMD = egress.AIMDConfig{}`. Before downgrading to v0.2.x or earlier,
+ensure the saved file omits `aimd` so the older strict JSON decoder accepts it.
+
 ## Sliding failure windows
 
 The default breaker uses `failure_threshold`. To catch intermittent

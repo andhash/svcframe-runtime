@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package egress manages source address selection, deadlines, retries and
-// circuit breakers for outbound HTTP requests.
+// circuit breakers for outbound HTTP requests. [AIMDConfig] optionally
+// adjusts concurrency per destination.
 //
 // Use [Open] to create a manager and [Manager.Apply] to install policies.
 // For each operation, call [Manager.Run] with a policy name. Rebuild the
@@ -85,7 +86,15 @@ type Settings struct {
 	FailureWindows map[string]FailureWindow `json:"failure_windows,omitempty"`
 }
 
-func (s *Settings) validate(local []string) error {
+// Configuration is the complete settings file. It extends [Settings] with
+// optional adaptive concurrency. The zero AIMD value keeps fixed limits
+// and the original JSON representation.
+type Configuration struct {
+	Settings
+	AIMD AIMDConfig `json:"aimd,omitzero"`
+}
+
+func (s *Configuration) validate(local []string) error {
 	if err := s.Config.validate(local); err != nil {
 		return err
 	}
@@ -97,7 +106,7 @@ func (s *Settings) validate(local []string) error {
 			return fmt.Errorf("failure window for %q: %w", name, err)
 		}
 	}
-	return nil
+	return s.AIMD.validate(s.Parallel)
 }
 
 // LocalIPs enumerates assignable unicast addresses in this service's namespace.
@@ -217,14 +226,16 @@ var ErrInUse = errors.New("policy still in use")
 // ErrPolicy indicates that the requested policy is unavailable or disabled.
 var ErrPolicy = errors.New("network policy unavailable")
 
-// Open loads JSON [Settings] (including legacy [Config] files) from path.
+// Open loads JSON [Configuration] (including [Settings] and [Config] files) from path.
 // A missing file starts with an empty, disabled configuration. An empty
 // path keeps settings in memory.
 // If supplied, used returns policy names referenced by the application.
 // [Manager.Apply] checks those names before publishing a change.
 func Open(path string, used func() []string) (*Manager, error) {
 	m := &Manager{path: path, used: used}
-	c := Settings{Config: Config{Addresses: map[string]Address{}, Policies: map[string]Policy{}}}
+	var c Configuration
+	c.Addresses = map[string]Address{}
+	c.Policies = map[string]Policy{}
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err == nil {
@@ -241,7 +252,7 @@ func Open(path string, used func() []string) (*Manager, error) {
 		return nil, err
 	}
 	m.state.hosts = make(map[string]*destination)
-	m.state.setLimits(c.Config)
+	m.state.setLimits(c)
 	m.current.Store(m.state.newGeneration(c, nil))
 	return m, nil
 }
@@ -276,15 +287,27 @@ func (m *Manager) Names() []string {
 	slices.Sort(names)
 	return names
 }
-func revision(c Settings) string { b, _ := json.Marshal(c); return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func revision(c Configuration) string {
+	b, _ := json.Marshal(c)
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
 
-// Settings returns the revision and an editable copy of all settings from
-// one snapshot. Pass both to [Manager.ApplySettings] to change windows.
+// Settings returns the revision, base configuration and failure windows.
+// Pass both values to [Manager.ApplySettings] to change windows.
 func (m *Manager) Settings() (revision string, settings Settings) {
+	rev, c := m.Configuration()
+	return rev, c.Settings
+}
+
+// Configuration returns the revision and an editable copy of all settings
+// from one snapshot. Pass both to [Manager.ApplyConfiguration] to edit AIMD.
+func (m *Manager) Configuration() (revision string, config Configuration) {
 	g := m.current.Load()
-	windows := make(map[string]FailureWindow, len(g.cfg.FailureWindows))
-	maps.Copy(windows, g.cfg.FailureWindows)
-	return g.rev, Settings{Config: cloneConfig(g.cfg.Config), FailureWindows: windows}
+	c := g.cfg
+	c.Config = cloneConfig(c.Config)
+	c.FailureWindows = make(map[string]FailureWindow, len(g.cfg.FailureWindows))
+	maps.Copy(c.FailureWindows, g.cfg.FailureWindows)
+	return g.rev, c
 }
 
 // GuardBindings makes Apply acquire the lock used to edit policy references.
@@ -293,24 +316,30 @@ func (m *Manager) Settings() (revision string, settings Settings) {
 func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 
 // Apply replaces the base configuration if rev matches the current revision.
-// It retains failure windows for policies that still exist.
+// It retains AIMD and failure windows for policies that still exist.
 // It validates enabled addresses against [LocalIPs] and checks for policies
 // in use. A file-backed manager saves changes before publishing them.
 // Routes retain their health and counters while the source IP remains in use.
 // New limits apply to queued attempts and account for work already running.
 // Changing the retry rate preserves available credit up to the new capacity.
 func (m *Manager) Apply(rev string, input Config) error {
-	return m.apply(rev, Settings{Config: input}, true)
+	return m.apply(rev, Settings{Config: input}, true, nil)
 }
 
-// ApplySettings replaces the complete configuration, including failure
-// windows, with the same revision and persistence checks as [Manager.Apply].
+// ApplySettings replaces the base configuration and failure windows while
+// preserving AIMD, with the same checks as [Manager.Apply].
 // Remove a policy's window entry to restore consecutive-failure detection.
 func (m *Manager) ApplySettings(rev string, input Settings) error {
-	return m.apply(rev, input, false)
+	return m.apply(rev, input, false, nil)
 }
 
-func (m *Manager) apply(rev string, input Settings, keepWindows bool) error {
+// ApplyConfiguration replaces all settings atomically with the same checks
+// as [Manager.Apply]. Set AIMD to [AIMDConfig]{} to restore fixed limits.
+func (m *Manager) ApplyConfiguration(rev string, input Configuration) error {
+	return m.apply(rev, input.Settings, false, &input.AIMD)
+}
+
+func (m *Manager) apply(rev string, input Settings, keepWindows bool, aimd *AIMDConfig) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.current.Load()
@@ -325,11 +354,14 @@ func (m *Manager) apply(rev string, input Settings, keepWindows bool) error {
 			}
 		}
 	}
-	raw, err := json.Marshal(input)
+	if aimd == nil {
+		aimd = &old.cfg.AIMD
+	}
+	raw, err := json.Marshal(Configuration{Settings: input, AIMD: *aimd})
 	if err != nil {
 		return err
 	}
-	var c Settings
+	var c Configuration
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return err
 	}
@@ -377,7 +409,7 @@ func (m *Manager) apply(rev string, input Settings, keepWindows bool) error {
 	}
 	m.state.mu.Lock()
 	next := m.state.newGeneration(c, old)
-	m.state.setLimits(c.Config)
+	m.state.setLimits(c)
 	next.record(Event{At: time.Now().UTC(), Reason: "configuration_changed"})
 	old.retired = true
 	m.current.Store(next)

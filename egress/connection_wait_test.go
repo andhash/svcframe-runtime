@@ -49,6 +49,7 @@ func TestConnectionWaitDoesNotOpenCircuit(t *testing.T) {
 			})
 
 			var waits, connections, writes atomic.Int32
+			setAIMD(t, m, AIMDConfig{Enabled: true})
 			trace := &httptrace.ClientTrace{
 				GetConn:      func(string) { waits.Add(1) },
 				GotConn:      func(httptrace.GotConnInfo) { connections.Add(1) },
@@ -86,6 +87,7 @@ func TestConnectionWaitDoesNotOpenCircuit(t *testing.T) {
 					t.Fatalf("waits=%d connections=%d writes=%d server requests=%d", waits.Load(), connections.Load(), writes.Load(), received.Load())
 				}
 				routes := m.View().Routes
+				checkLimit(t, m, 8, 1, 0)
 				if len(routes) != 1 || routes[0].State != "closed" || routes[0].Attempts != 0 || routes[0].LastError != "" {
 					t.Errorf("local waits changed route health: %+v", routes)
 				}
@@ -112,6 +114,7 @@ func TestClientTimeoutWaitingForHeadersOpensCircuit(t *testing.T) {
 	srv.Client().Timeout = 150 * time.Millisecond
 	m := fixture(t)
 	edit(t, m, func(c *Config) { c.Policies["peer"] = Policy{Mode: "system", Deadline: 3000} })
+	setAIMD(t, m, AIMDConfig{Enabled: true})
 	run := func() error { return m.Run(t.Context(), "peer", srv.URL, Options{}, getFrom(srv)) }
 	for range 2 {
 		if err := run(); !errors.Is(err, context.DeadlineExceeded) {
@@ -121,6 +124,7 @@ func TestClientTimeoutWaitingForHeadersOpensCircuit(t *testing.T) {
 	if err := run(); !errors.Is(err, ErrOpen) || received.Load() != 2 {
 		t.Fatalf("expected two real requests then ErrOpen, got %v, received %d", err, received.Load())
 	}
+	checkLimit(t, m, 2, 0, 0)
 	routes := m.View().Routes
 	if len(routes) != 1 || routes[0].Attempts != 2 || routes[0].LastError != "response_timeout" {
 		t.Fatalf("header timeout: %+v", routes)

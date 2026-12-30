@@ -308,7 +308,7 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 			g.release(d)
 			return err
 		}
-		lease := g.pick(host, name, skip)
+		lease := g.pick(d, host, name, skip)
 		var result outcome
 		func() {
 			defer func() {

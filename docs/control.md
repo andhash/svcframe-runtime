@@ -82,6 +82,15 @@ disable all windows. A window for an unknown policy returns `400`.
 Window settings participate in the revision. The field is absent from
 responses and saved files when no windows are enabled.
 
+From v0.3.0, `config.aimd` controls [adaptive concurrency](egress.md#adaptive-concurrency).
+Omit it on PUT to preserve the rule, supply `{"enabled":true}` to enable
+defaults, or supply `{}` to restore fixed limits. A supplied object replaces
+the whole rule. The normalized rule participates in the revision. When
+enabled, responses include a read-only `adaptive_limits` array once the
+manager has seen traffic. Each row has `host`, `limit`, `in_flight` and
+`waiting`. Exclude these diagnostics from PUT. With fixed limits both
+`aimd` and `adaptive_limits` are omitted.
+
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
 | `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
@@ -101,8 +110,9 @@ responses and saved files when no windows are enabled.
   falls back to system routing.
 - `m.Apply(view.Revision, config)` checks for a stale revision
   (`ErrConflict`) and keeps existing windows for retained policies.
-  Use `m.Settings()` and `m.ApplySettings(rev, settings)` for a full
-  replacement including windows. For a changed
+  Use `m.Settings()` and `m.ApplySettings(rev, settings)` to edit windows.
+  Both APIs preserve AIMD. Use `m.Configuration()` and
+  `m.ApplyConfiguration(rev, config)` to replace all settings. For a changed
   file-backed config, it writes and syncs a temporary file before renaming
   it into place and publishing the change. The file stores only settings
   and has a 64 KiB limit. Editing it externally does not reload the manager.
@@ -159,8 +169,13 @@ pools. They share the following state with new operations.
   Restarting the process clears samples.
 - **Concurrency** includes attempts admitted before the update. Lowering
   `max_parallel_per_host` lets existing work finish and queues new attempts
-  until usage falls below the limit. Raising it admits waiting attempts
-  immediately, up to the new limit.
+  until usage falls below the limit. With fixed limits, raising it admits
+  waiting attempts immediately, up to the new limit.
+- **AIMD** retains the learned limit and success count on unrelated edits.
+  Changing the rule or ceiling clamps the current limit to the new bounds,
+  clears partial success counts and ignores feedback from attempts already
+  running. Disabling AIMD restores the fixed ceiling immediately. A restart
+  starts each destination at the configured ceiling.
 - **Retry budgets** and `suppressed_retries` survive updates. Changing
   `retries_per_minute` accounts for time elapsed at the previous rate and
   caps remaining credit at the new capacity. Increasing the rate does not

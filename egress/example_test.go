@@ -15,6 +15,53 @@ import (
 	"github.com/andhash/svcframe-runtime/egress"
 )
 
+// Halve the destination limit on HTTP 429 and add one slot after two
+// successful attempts. The response status reaches AIMD even when the
+// caller accepts the response without requesting a retry.
+func ExampleManager_ApplyConfiguration() {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}
+	}))
+	defer srv.Close()
+
+	m, err := egress.Open("", nil)
+	if err != nil {
+		panic(err)
+	}
+	rev, c := m.Configuration()
+	c.Enabled = true
+	c.Policies["catalog"] = egress.Policy{Mode: "system"}
+	c.Parallel = 8
+	c.AIMD = egress.AIMDConfig{Enabled: true, SuccessThreshold: 2}
+	if err := m.ApplyConfiguration(rev, c); err != nil {
+		panic(err)
+	}
+	for range 3 {
+		err := m.Run(context.Background(), "catalog", srv.URL, egress.Options{}, func(ctx context.Context) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := egress.Do(srv.Client(), req)
+			if err != nil {
+				return err
+			}
+			return resp.Body.Close()
+		})
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(m.AdaptiveLimits()[0].Limit)
+	}
+	// Output:
+	// 4
+	// 4
+	// 5
+}
+
 // Open a circuit after two network failures in four attempts, even with
 // successful calls between them. The callback simulates the transport.
 func ExampleManager_ApplySettings() {

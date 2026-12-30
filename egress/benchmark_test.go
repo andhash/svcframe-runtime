@@ -10,6 +10,16 @@ import (
 // Measure policy selection and accounting for one host without network I/O.
 func BenchmarkManagerRun(b *testing.B) {
 	m := fixture(b)
+	benchmarkRun(b, m)
+}
+
+func BenchmarkManagerRunAIMD(b *testing.B) {
+	m := fixture(b)
+	setAIMD(b, m, AIMDConfig{Enabled: true, TargetLatencyMS: 500})
+	benchmarkRun(b, m)
+}
+
+func benchmarkRun(b *testing.B, m *Manager) {
 	run := func() error {
 		return m.Run(b.Context(), "quotes", example, Options{}, func(context.Context) error { return nil })
 	}

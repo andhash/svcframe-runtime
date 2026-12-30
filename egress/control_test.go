@@ -42,7 +42,8 @@ func TestLocalControlContract(t *testing.T) {
 		},
 	}}
 	defer client.CloseIdleConnections()
-	var settings egress.Settings
+	var settings egress.Configuration
+	var limits []egress.AdaptiveLimit
 	call := func(method, body string, status int) string {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, "http://local/egress", strings.NewReader(body))
@@ -55,9 +56,10 @@ func TestLocalControlContract(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		var data struct {
-			Revision string          `json:"revision"`
-			Error    string          `json:"error"`
-			Config   egress.Settings `json:"config"`
+			Revision string                 `json:"revision"`
+			Error    string                 `json:"error"`
+			Config   egress.Configuration   `json:"config"`
+			Limits   []egress.AdaptiveLimit `json:"adaptive_limits"`
 		}
 		if err = json.NewDecoder(resp.Body).Decode(&data); err != nil {
 			t.Fatal(err)
@@ -66,6 +68,7 @@ func TestLocalControlContract(t *testing.T) {
 			t.Fatalf("%s returned %d %+v", method, resp.StatusCode, data)
 		}
 		settings = data.Config
+		limits = data.Limits
 		return data.Revision
 	}
 	old := call("GET", "", 200)
@@ -92,8 +95,8 @@ func TestLocalControlContract(t *testing.T) {
 	}
 
 	// Window settings round-trip through the wire contract and the file.
-	put := func(windows string, status int) string {
-		return call("PUT", `{"revision":"`+rev+`","config":{"enabled":true,"policies":{"web":{"mode":"system"}}`+windows+`}}`, status)
+	put := func(options string, status int) string {
+		return call("PUT", `{"revision":"`+rev+`","config":{"enabled":true,"policies":{"web":{"mode":"system"}}`+options+`}}`, status)
 	}
 	put(`,"failure_windows":{"web":{"size":2,"min_samples":3,"failure_percent":50}}`, 400)
 	put(`,"failure_windows":{"web":{"size":3,"min_samples":2,"failure_percent":50,"typo":1}}`, 400)
@@ -110,6 +113,33 @@ func TestLocalControlContract(t *testing.T) {
 	}
 	if put("", 200) != rev || len(settings.FailureWindows) != 1 {
 		t.Fatal("legacy PUT dropped the window")
+	}
+	before := rev
+	put(`,"aimd":{"enabled":true,"min_limit":9}`, 400)
+	put(`,"aimd":{"enabled":true,"typo":1}`, 400)
+	rev = put(`,"aimd":{"enabled":true}`, 200)
+	if rev == before || !settings.AIMD.Enabled || settings.AIMD.DecreasePercent != 50 || len(settings.FailureWindows) != 1 {
+		t.Fatal("AIMD update lost settings", settings)
+	}
+	if err := m.Run(t.Context(), "web", "https://example.test/secret", egress.Options{}, func(ctx context.Context) error {
+		egress.BodyError(ctx, context.DeadlineExceeded)
+		return context.DeadlineExceeded
+	}); err != context.DeadlineExceeded {
+		t.Fatal(err)
+	}
+	if put("", 200) != rev || call("GET", "", 200) != rev || !settings.AIMD.Enabled || len(limits) != 1 || limits[0] != (egress.AdaptiveLimit{Host: "example.test:443", Limit: 4}) {
+		t.Fatal("legacy PUT or GET lost AIMD", settings, limits)
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, c := saved.Configuration(); got != rev || c.AIMD != settings.AIMD || len(saved.AdaptiveLimits()) != 0 {
+		t.Fatal("restart must restore settings only", got, c)
+	}
+	rev = put(`,"aimd":{}`, 200)
+	if rev != before || settings.AIMD.Enabled || limits != nil {
+		t.Fatal("failed to restore v0.2.0", settings, limits)
 	}
 	if put(`,"failure_windows":{}`, 200) == rev || len(settings.FailureWindows) != 0 {
 		t.Fatal("explicit empty map did not clear the window")

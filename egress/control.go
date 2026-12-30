@@ -22,12 +22,19 @@ type Update struct {
 	Config   Config `json:"config"`
 }
 
+type controlView struct {
+	View
+	Config         Configuration   `json:"config"`
+	AdaptiveLimits []AdaptiveLimit `json:"adaptive_limits,omitempty"`
+}
+
 // Listen starts serving GET and PUT /egress on a mode 0600 Unix socket and
 // returns after startup. Use an absolute path of at most 100 bytes in an
 // existing directory with no group or other permissions. Cancel ctx to stop
 // the listener. Both methods return a [View] on success. PUT takes an [Update].
-// The config field in either direction can also include the failure_windows
-// map from [Settings]. Omit it to preserve windows or send {} to clear them.
+// The config field in either direction can also include failure_windows
+// and aimd from [Configuration]. Omit either field to preserve it or send
+// {} to clear it. With AIMD enabled, adaptive_limits shows live limits.
 func (m *Manager) Listen(ctx context.Context, path string) error {
 	if !filepath.IsAbs(path) || len(path) > 100 {
 		return errors.New("invalid egress socket path")
@@ -71,14 +78,17 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodPut {
 		var update struct {
-			Revision string   `json:"revision"`
-			Config   Settings `json:"config"`
+			Revision string `json:"revision"`
+			Config   struct {
+				Settings
+				AIMD *AIMDConfig `json:"aimd"`
+			} `json:"config"`
 		}
 		err := svcframe.DecodeJSON(r.Body, &update, 64<<10)
 		if err == nil {
-			// A legacy controller cannot represent the optional map. An
-			// explicit empty object, unlike an omitted field, clears it.
-			err = m.apply(update.Revision, update.Config, update.Config.FailureWindows == nil)
+			// Preserve optional settings omitted by legacy controllers.
+			c := update.Config
+			err = m.apply(update.Revision, c.Settings, c.FailureWindows == nil, c.AIMD)
 		}
 		if err != nil {
 			status, code := 400, "invalid_egress"
@@ -97,13 +107,11 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v, windows := m.view()
-	if len(windows) == 0 {
-		json.NewEncoder(w).Encode(v)
+	var v controlView
+	v.View = m.view(&v)
+	if len(v.Config.FailureWindows) == 0 && !v.Config.AIMD.Enabled {
+		json.NewEncoder(w).Encode(v.View)
 		return
 	}
-	json.NewEncoder(w).Encode(struct {
-		View
-		Config Settings `json:"config"`
-	}{v, Settings{Config: v.Config, FailureWindows: windows}})
+	json.NewEncoder(w).Encode(v)
 }
