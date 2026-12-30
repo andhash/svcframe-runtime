@@ -327,8 +327,23 @@ curl -fsS -H 'Authorization: Bearer reader' http://127.0.0.1:18081/metrics
 серверу. В терминале сервиса появятся четыре спана одной трассы. Счётчик
 `svcframe_egress_attempts_total` покажет одну неудачную попытку и один
 успешный повтор. Для своего сервиса установите отдельный модуль командой
-`go get github.com/andhash/svcframe-runtime/telemetry@v0.1.0` и подключите
+`go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0` и подключите
 провайдеры по [руководству](telemetry.md).
+
+Вызовите `reg, err := inst.ObserveEgress(manager)` один раз на провайдер.
+После проверки ошибки запланируйте `defer reg.Unregister()`. Сбор охватывает
+также прямые вызовы `manager.Run` и `egress.RunHedged`. Версия v0.2.0
+автоматически подключает [коммит ядра с методом Metrics](https://github.com/andhash/svcframe-runtime/commit/b63eebd77c983ecacca9c2807742609a289ae27a)
+по псевдоверсии Go. Если ядро нужно оставить на v0.5.0, используйте telemetry v0.1.0.
+
+В [таблице метрик](telemetry.md#manager-metrics) приведены имена для обоих
+экспортёров. В Prometheus ищите их по префиксу `svcframe_egress_`.
+
+- `aimd_limit` и `aimd_adjustments_total` показывают текущие лимиты и их изменения.
+- `hedges_started_total` и `hedges_won_total` учитывают запущенные и выигравшие дополнительные попытки.
+- `budget_available`, `budget_spent_total` и `budget_denied_total` разделяют повторы и hedging по метке `kind`. При двух фиксированных бюджетах остаток общий, берите значение одного из них.
+- `queue_waiting` показывает длину очереди. У `load_shed_total` метка `reason` разделяет отказ из-за нехватки места и истечение времени ожидания.
+- `idle_ttl_seconds` показывает настройку TTL, `evictions_total` считает удалённые неактивные направления.
 
 ## Руководства на английском
 

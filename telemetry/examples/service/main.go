@@ -55,10 +55,18 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	v := m.View()
-	v.Config.Enabled = true
-	v.Config.Policies["catalog"] = egress.Policy{Mode: "system", Attempts: 2}
-	if err := m.Apply(v.Revision, v.Config); err != nil {
+	rev, cfg := m.Configuration()
+	cfg.Enabled = true
+	cfg.Policies["catalog"] = egress.Policy{Mode: "system", Attempts: 2}
+	cfg.AIMD = egress.AIMDConfig{Enabled: true}
+	if err := m.ApplyConfiguration(rev, cfg); err != nil {
+		return err
+	}
+	rev, admission := m.Admission()
+	admission.MaxQueuedPerHost = 16
+	admission.MaxQueueWaitMS = 250
+	admission.IdleTTLSeconds = 60
+	if err := m.ApplyAdmission(rev, admission); err != nil {
 		return err
 	}
 	reg, err := inst.ObserveEgress(m)

@@ -154,8 +154,13 @@ providers and can expose a [Prometheus scrape handler](https://pkg.go.dev/github
 on a route you choose. Install it separately in your application.
 
 ```sh
-go get github.com/andhash/svcframe-runtime/telemetry@v0.1.0
+go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0
 ```
+
+Register `inst.ObserveEgress(manager)` once to export AIMD, hedging,
+retry and hedge budgets, queue depth, load shedding and idle expiry.
+Go automatically selects the core [snapshot commit](https://github.com/andhash/svcframe-runtime/commit/b63eebd77c983ecacca9c2807742609a289ae27a)
+required by telemetry v0.2.0.
 
 The [loopback example](telemetry/examples/service/main.go) returns a temporary
 error on the first outbound request, retries it and prints the trace.

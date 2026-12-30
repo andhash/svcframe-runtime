@@ -6,7 +6,8 @@
 // Use [New] to connect the providers. Wrap the service with [Instrumentation.Handler]
 // and call [Instrumentation.Run] for outbound operations. Use [Do] to propagate
 // W3C Trace Context to trusted destinations. [Instrumentation.ObserveEgress]
-// collects route counts and suppressed retries from a manager.
+// collects breaker, AIMD, hedging, budget, queue, load shedding and idle
+// destination metrics directly from a manager, including unwrapped calls.
 //
 // The [prometheus subpackage] exposes metrics through a private registry.
 //

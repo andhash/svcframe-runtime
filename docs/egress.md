@@ -416,7 +416,7 @@ Enabling expiry starts the idle clock for already inactive destinations.
 Changing a positive TTL keeps elapsed idle time.
 
 New operations reclaim expired entries before checking the 512 limit.
-`View`, `AdaptiveLimits`, `AdmissionStats` and control reads also trigger
+`View`, `Metrics`, `AdaptiveLimits`, `AdmissionStats` and control reads also trigger
 cleanup. There is no background timer. An active breaker cooldown delays
 eviction until its end. If no entry can be reclaimed, a new destination
 still returns `ErrBusy`.

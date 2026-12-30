@@ -76,6 +76,10 @@ func classify(err error) string {
 	switch {
 	case err == nil:
 		return "success"
+	case errors.Is(err, egress.ErrQueueFull):
+		return "queue_full"
+	case errors.Is(err, egress.ErrQueueTimeout):
+		return "queue_timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -99,38 +103,4 @@ func outcome(span trace.Span, result string) attribute.KeyValue {
 		span.SetAttributes(semconv.ErrorTypeKey.String(result))
 	}
 	return attr
-}
-
-// ObserveEgress collects route counts by breaker state and the cumulative
-// suppressed retry count from one manager, including traffic outside Run.
-// Register once per meter and call Unregister before replacing the manager.
-func (i *Instrumentation) ObserveEgress(manager *egress.Manager) (metric.Registration, error) {
-	if manager == nil {
-		return nil, errors.New("telemetry: nil egress manager")
-	}
-	routes, err := i.meter.Int64ObservableGauge("svcframe.egress.routes",
-		metric.WithDescription("Current outbound routes by circuit breaker state."))
-	if err != nil {
-		return nil, err
-	}
-	suppressed, err := i.meter.Int64ObservableCounter("svcframe.egress.suppressed_retries",
-		metric.WithDescription("Retries denied by the manager or destination budget."))
-	if err != nil {
-		return nil, err
-	}
-	return i.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		view := manager.View()
-		counts := map[string]int64{"closed": 0, "open": 0, "half_open": 0}
-		for _, route := range view.Routes {
-			counts[route.State]++
-		}
-		for state, count := range counts {
-			o.ObserveInt64(routes, count, metric.WithAttributes(attribute.String("state", state)))
-		}
-		o.ObserveInt64(suppressed, int64(view.Suppressed))
-		return nil
-	}, routes, suppressed)
 }
