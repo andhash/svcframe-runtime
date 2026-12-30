@@ -20,6 +20,12 @@ func BenchmarkManagerRunAIMD(b *testing.B) {
 	benchmarkRun(b, m)
 }
 
+func BenchmarkManagerRunRelativeBudgets(b *testing.B) {
+	m := fixture(b)
+	setBudgets(b, m, RelativeBudgets{Retry: &RelativeBudget{Percent: 10}, Hedge: &RelativeBudget{Percent: 5}})
+	benchmarkRun(b, m)
+}
+
 // Measure the cost of opting into hedging when the primary returns quickly.
 func BenchmarkRunHedgedFastPrimary(b *testing.B) {
 	m := hedgeManager(b)

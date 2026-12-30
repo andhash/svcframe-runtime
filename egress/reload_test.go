@@ -226,23 +226,23 @@ func TestReloadChangesRetryRate(t *testing.T) {
 		setRate(1)
 		g := m.current.Load()
 		d := g.target("example.test:443")
-		if !g.retryAllowed(d) {
+		if g.prepareRetry(d) != prepaidRetry {
 			t.Fatal("missing initial retry")
 		}
 		time.Sleep(20 * time.Second)
 		setRate(2)
 		time.Sleep(15 * time.Second)
-		if g.retryAllowed(d) {
+		if g.prepareRetry(d) != deniedRetry {
 			t.Fatal("new rate applied retroactively")
 		}
 		time.Sleep(6 * time.Second)
-		if !g.retryAllowed(d) {
+		if g.prepareRetry(d) != prepaidRetry {
 			t.Fatal("old operation did not pick up new rate")
 		}
 		time.Sleep(2 * time.Minute)
 		setRate(1)
 		setRate(2)
-		if !g.retryAllowed(d) || g.retryAllowed(d) {
+		if g.prepareRetry(d) != prepaidRetry || g.prepareRetry(d) != deniedRetry {
 			t.Fatal("rate decrease did not cap accumulated tokens")
 		}
 	})

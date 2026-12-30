@@ -78,6 +78,8 @@ type managerState struct {
 	aimd       AIMDConfig
 	rate       int
 	budget     bucket
+	relative   RelativeBudgets
+	credit     relativeCredit
 	suppressed uint64
 	hedges     HedgeStats
 	events     []Event
@@ -96,7 +98,7 @@ func (s *managerState) record(e Event) {
 // source back in the current view.
 type generation struct {
 	*managerState
-	cfg     Configuration
+	cfg     configFile
 	rev     string
 	retired bool
 	pools   map[poolKey]*http.Transport
@@ -110,7 +112,7 @@ type policyPath struct {
 	windows map[string]*sourceWindows // source IP -> per-destination windows
 }
 
-func (s *managerState) newGeneration(c Configuration, old *generation) *generation {
+func (s *managerState) newGeneration(c configFile, old *generation) *generation {
 	g := &generation{
 		managerState: s,
 		cfg:          c,
@@ -178,7 +180,7 @@ type lease struct {
 	limitEpoch uint64
 }
 
-func (g *generation) pick(d *destination, host, policy string, skip map[string]bool) lease {
+func (g *generation) pick(d *destination, host, policy string, skip map[string]bool, kind admission) lease {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
@@ -187,10 +189,14 @@ func (g *generation) pick(d *destination, host, policy string, skip map[string]b
 			continue
 		}
 		r := g.routes[addr][host]
-		if r != nil && r.State != "closed" {
-			if r.probing || now.Before(r.Until) {
-				continue
-			}
+		probe := r != nil && r.State != "closed"
+		if probe && (r.probing || now.Before(r.Until)) {
+			continue
+		}
+		if !g.account(d, kind) {
+			return lease{}
+		}
+		if probe {
 			r.State = "half_open"
 			r.probing = true
 		}

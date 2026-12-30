@@ -78,7 +78,7 @@ func (a *attempt) tryHedge(ctx context.Context, name string, first lease, slots 
 				return lease{}
 			}
 		}
-		if !g.spendRetry(d) {
+		if !g.spendHedge(d) {
 			if slots != nil {
 				<-slots
 			}

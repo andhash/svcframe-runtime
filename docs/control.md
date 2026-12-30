@@ -91,6 +91,14 @@ manager has seen traffic. Each row has `host`, `limit`, `in_flight` and
 `waiting`. Exclude these diagnostics from PUT. With fixed limits both
 `aimd` and `adaptive_limits` are omitted.
 
+From v0.4.1, `config.relative_budgets` optionally sets separate
+[retry and hedge budgets](egress.md#relative-budgets). Omit the field on
+PUT to preserve both rules. Supplying an object replaces the entire pair.
+An omitted kind reverts to the shared fixed budget. For example,
+`{"hedge":{"percent":0}}` blocks hedges and selects fixed retries.
+Send `"relative_budgets": {}` to restore both fixed budgets. GET and saved
+files omit the field in that mode. Only the rules enter the revision.
+
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
 | `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
@@ -112,7 +120,9 @@ manager has seen traffic. Each row has `host`, `limit`, `in_flight` and
   (`ErrConflict`) and keeps existing windows for retained policies.
   Use `m.Settings()` and `m.ApplySettings(rev, settings)` to edit windows.
   Both APIs preserve AIMD. Use `m.Configuration()` and
-  `m.ApplyConfiguration(rev, config)` to replace all settings. For a changed
+  `m.ApplyConfiguration(rev, config)` to edit AIMD. All three APIs preserve
+  relative budgets. Edit those with `m.RelativeBudgets()` and
+  `m.ApplyRelativeBudgets(rev, rules)`. For a changed
   file-backed config, it writes and syncs a temporary file before renaming
   it into place and publishing the change. The file stores only settings
   and has a 64 KiB limit. Editing it externally does not reload the manager.
@@ -139,7 +149,7 @@ history. Inspect the manager that actually runs the outbound requests.
 | `ErrPolicy` | Check `config.enabled` and the exact policy name. `Run` requires a name. |
 | `ErrOpen` | No eligible route was available for the first attempt. Inspect `routes[].state` and `retry_at`. Recovery probes use real traffic. |
 | `ErrBusy` | The manager already tracks 512 destinations. Editing policies does not free destination slots. Check how the application chooses destination hosts and ports. |
-| `suppressed_retries` increases | A retry lacked a manager or destination token. Inspect retry volume and `retries_per_minute`. |
+| `suppressed_retries` increases | A retry or hedge lacked a manager or destination token. Inspect `relative_budgets` and `retries_per_minute`. |
 | `egress attempt endpoint mismatch` | Match the hostname and effective port passed to `Run` and make only one `Do` call per callback. |
 | `bound egress cannot use a proxy` | Check the client's proxy function and environment for this URL. A bound route needs a direct connection. |
 
@@ -180,9 +190,14 @@ pools. They share the following state with new operations.
   `retries_per_minute` accounts for time elapsed at the previous rate and
   caps remaining credit at the new capacity. Increasing the rate does not
   grant extra tokens immediately.
+- **Relative budgets** preserve fractional credit. A new percentage applies
+  to future primary attempts. Lowering `burst` caps saved credit. Raising
+  it adds no tokens. Removing a rule or setting its percentage to zero
+  clears that kind's relative balance.
 
 For example, adding a policy while a route is cooling down leaves its
 `retry_at` unchanged. The next request still needs an eligible route.
 The manager keeps its destination table and recent events across updates.
 After a process restart, a file-backed manager reloads the configured
-limits and policies. It starts with empty route history and full retry budgets.
+limits and policies. Route history and relative balances start empty.
+Time-based buckets start full.

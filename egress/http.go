@@ -311,8 +311,12 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		if n > 0 && !g.retryAllowed(d) {
-			return zero, last
+		kind := primary
+		if n > 0 {
+			kind = g.prepareRetry(d)
+			if kind == deniedRetry {
+				return zero, last
+			}
 		}
 		if err := g.acquire(ctx, d); err != nil {
 			return zero, err
@@ -321,7 +325,7 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 			g.release(d)
 			return zero, err
 		}
-		lease := g.pick(d, host, name, skip)
+		lease := g.pick(d, host, name, skip, kind)
 		if lease.route == nil {
 			g.releaseSlots(d, opt.Slots)
 			if last != nil {

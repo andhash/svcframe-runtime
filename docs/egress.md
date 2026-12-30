@@ -208,7 +208,8 @@ waits for both callbacks to exit. Read and close the body inside the callback.
   already returned `429` cannot trigger a hedge while you process its body.
 - The copy needs immediate space under the fixed or [adaptive limit](#adaptive-concurrency)
   and in `Options.Slots`. It never queues for those slots. It consumes one
-  retry token from each budget. A denied slot costs no tokens.
+  token at both manager and destination level under the applicable
+  [budget](#relative-budgets). A denied slot costs no tokens.
 - In `system` and `fixed` mode both attempts use the same source. In
   `failover` the copy requires another eligible source. Both circuits must
   be closed. Recovery probes always run without a hedge.
@@ -229,6 +230,63 @@ sequential. Existing files and settings need no changes.
 Track `m.HedgeStats().Started` and `m.HedgeStats().Won` to compare extra
 requests with winning copies. These per-manager counters survive configuration
 updates and reset on process restart. See the [runnable example](../egress/example_test.go).
+
+## Relative budgets
+
+By default retries and hedges share time-based token buckets. Use
+`relative_budgets` to scale extra attempts with primary traffic instead.
+Enable either rule or both. The example below earns one sequential retry
+per ten primary attempts and one concurrent hedge per twenty.
+
+```json
+{
+  "enabled": true,
+  "policies": {"catalog": {"mode": "system", "max_attempts": 2}},
+  "relative_budgets": {
+    "retry": {"percent": 10, "burst": 4},
+    "hedge": {"percent": 5, "burst": 2}
+  }
+}
+```
+
+Each primary attempt admitted to a route earns credit for both configured
+rules, even if the call itself cannot be replayed. The manager tracks
+credit globally and separately for each host and port across policies.
+A retry or hedge costs one full token at both levels. Neither earns more
+credit. A refusal at either level leaves both balances intact and increments
+`suppressed_retries` once.
+
+| Setting | Meaning |
+| --- | --- |
+| `percent` | Integer 0–100. Each primary earns this many hundredths of a token. Zero or omission inside a supplied rule blocks that kind of attempt |
+| `burst` | Maximum whole tokens saved at each level, 1–3600. Zero or omission selects 10 |
+| Omitted rule | Use the original shared per-minute budget for that kind |
+
+Credit starts empty, accumulates exactly and never grows with idle time.
+At 5% the twentieth primary can fund the first hedge. Saving credit
+permits short bursts, so the percentage bounds cumulative traffic from
+startup under unchanged rules. It is not a rolling time window.
+Each configured rule replaces the per-minute cap for its kind, including
+the ten-token destination cap. Retry and hedge percentages add together.
+The example allows at most 15 extra attempts per 100 primaries starting
+from empty balances. Replay safety, attempt limits, deadlines, circuit
+breakers and concurrency checks still apply.
+
+To change only hedging from Go, read the current rules before editing.
+
+```go
+rev, budgets := m.RelativeBudgets()
+budgets.Hedge = &egress.RelativeBudget{Percent: 5, Burst: 2}
+if err := m.ApplyRelativeBudgets(rev, budgets); err != nil {
+    return err
+}
+```
+
+[ApplyRelativeBudgets](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.ApplyRelativeBudgets)
+replaces both rules. Set one pointer to `nil` to restore its fixed budget,
+or apply `egress.RelativeBudgets{}` to restore both. Before downgrading to
+v0.4.0 or earlier, remove `relative_budgets` from the saved settings.
+See [control updates](control.md#wire-contract) for JSON replacement rules.
 
 ## Configure limits and recovery
 
@@ -270,7 +328,7 @@ Omit `circuit_breaker` for all defaults. If you override any threshold
 or cooldown, supply **all four** fields. The defaults apply to the
 all-zero breaker as a unit.
 
-- Retry tokens refill at the configured rate for the manager and at most
+- By default, retry tokens refill at the configured rate for the manager and at most
   10 per minute per destination. First attempts use no retry tokens.
 - A destination is a lowercase hostname plus port. Policies share its
   parallelism limit. Pass a shared, buffered `chan struct{}` as

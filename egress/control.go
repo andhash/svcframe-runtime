@@ -24,7 +24,7 @@ type Update struct {
 
 type controlView struct {
 	View
-	Config         Configuration   `json:"config"`
+	Config         configFile      `json:"config"`
 	AdaptiveLimits []AdaptiveLimit `json:"adaptive_limits,omitempty"`
 }
 
@@ -33,7 +33,8 @@ type controlView struct {
 // existing directory with no group or other permissions. Cancel ctx to stop
 // the listener. Both methods return a [View] on success. PUT takes an [Update].
 // The config field in either direction can also include failure_windows
-// and aimd from [Configuration]. Omit either field to preserve it or send
+// and aimd from [Configuration], plus relative_budgets from [RelativeBudgets].
+// Omit any of these fields to preserve it or send
 // {} to clear it. With AIMD enabled, adaptive_limits shows live limits.
 func (m *Manager) Listen(ctx context.Context, path string) error {
 	if !filepath.IsAbs(path) || len(path) > 100 {
@@ -81,14 +82,27 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 			Revision string `json:"revision"`
 			Config   struct {
 				Settings
-				AIMD *AIMDConfig `json:"aimd"`
+				AIMD            *AIMDConfig      `json:"aimd"`
+				RelativeBudgets *RelativeBudgets `json:"relative_budgets"`
 			} `json:"config"`
 		}
 		err := svcframe.DecodeJSON(r.Body, &update, 64<<10)
 		if err == nil {
 			// Preserve optional settings omitted by legacy controllers.
 			c := update.Config
-			err = m.apply(update.Revision, c.Settings, c.FailureWindows == nil, c.AIMD)
+			err = m.apply(update.Revision, func(next *configFile) {
+				if c.FailureWindows == nil {
+					next.replaceConfig(c.Config)
+				} else {
+					next.Settings = c.Settings
+				}
+				if c.AIMD != nil {
+					next.AIMD = *c.AIMD
+				}
+				if c.RelativeBudgets != nil {
+					next.RelativeBudgets = *c.RelativeBudgets
+				}
+			})
 		}
 		if err != nil {
 			status, code := 400, "invalid_egress"
@@ -109,7 +123,7 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 	}
 	var v controlView
 	v.View = m.view(&v)
-	if len(v.Config.FailureWindows) == 0 && !v.Config.AIMD.Enabled {
+	if len(v.Config.FailureWindows) == 0 && !v.Config.AIMD.Enabled && v.Config.RelativeBudgets == (RelativeBudgets{}) {
 		json.NewEncoder(w).Encode(v.View)
 		return
 	}

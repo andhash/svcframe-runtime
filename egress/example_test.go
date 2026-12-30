@@ -16,6 +16,43 @@ import (
 	"github.com/andhash/svcframe-runtime/egress"
 )
 
+// Allow one sequential retry per two original attempts, with at most
+// one retry in reserve. The first operation earns half a retry. The
+// second earns the rest and can retry its temporary error.
+func ExampleManager_ApplyRelativeBudgets() {
+	m, err := egress.Open("", nil)
+	if err != nil {
+		panic(err)
+	}
+	rev, c := m.Configuration()
+	c.Enabled = true
+	c.Policies["catalog"] = egress.Policy{Mode: "system", Attempts: 2}
+	if err = m.ApplyConfiguration(rev, c); err != nil {
+		panic(err)
+	}
+	rev, b := m.RelativeBudgets()
+	b.Retry = &egress.RelativeBudget{Percent: 50, Burst: 1}
+	b.Hedge = &egress.RelativeBudget{Percent: 5, Burst: 2}
+	if err = m.ApplyRelativeBudgets(rev, b); err != nil {
+		panic(err)
+	}
+	for range 2 {
+		attempts := 0
+		err := m.Run(context.Background(), "catalog", "https://catalog.example", egress.Options{ReplaySafe: true}, func(ctx context.Context) error {
+			attempts++
+			if attempts == 1 {
+				egress.Retry(ctx)
+				return errors.New("temporary")
+			}
+			return nil
+		})
+		fmt.Println(attempts, err)
+	}
+	// Output:
+	// 1 temporary
+	// 2 <nil>
+}
+
 // A read-only GET can start a second request if the first is slow.
 // The test server stalls the first request until the winner cancels it.
 func ExampleRunHedged() {

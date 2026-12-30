@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package egress
+
+import "fmt"
+
+// RelativeBudget earns Percent hundredths of an extra attempt per admitted
+// primary attempt. The balance starts empty and caps at Burst whole attempts.
+// Both the manager and the destination must have one whole attempt available.
+// Retries and hedges never earn credit.
+type RelativeBudget struct {
+	// Percent ranges from 0 to 100. Zero blocks this kind of extra attempt.
+	Percent int `json:"percent"`
+	// Burst limits saved credit, from 1 to 3600. Zero selects 10.
+	Burst int `json:"burst"`
+}
+
+// RelativeBudgets sets separate traffic-based budgets for sequential retries
+// and concurrent hedges. A nil rule keeps that kind on the shared time-based
+// budget from [Config.RetryPerMinute]. Both nil restore the original behavior.
+type RelativeBudgets struct {
+	Retry *RelativeBudget `json:"retry,omitempty"`
+	Hedge *RelativeBudget `json:"hedge,omitempty"`
+}
+
+func (b *RelativeBudget) validate(kind string) error {
+	if b == nil {
+		return nil
+	}
+	if b.Percent < 0 || b.Percent > 100 || b.Burst < 0 || b.Burst > 3600 {
+		return fmt.Errorf("invalid %s relative budget: percent must be 0..100 and burst 0..3600", kind)
+	}
+	if b.Burst == 0 {
+		b.Burst = 10
+	}
+	return nil
+}
+
+func (b RelativeBudgets) validate() error {
+	if err := b.Retry.validate("retry"); err != nil {
+		return err
+	}
+	return b.Hedge.validate("hedge")
+}
+
+// Configurations are deep copies. Equal rules need no updates to live hosts.
+func (b *RelativeBudget) equal(other *RelativeBudget) bool {
+	return b == other || b != nil && other != nil && *b == *other
+}
+
+// RelativeBudgets returns an editable snapshot and the configuration revision.
+// The revision covers all settings, excluding live balances.
+func (m *Manager) RelativeBudgets() (revision string, budgets RelativeBudgets) {
+	g := m.current.Load()
+	b := g.cfg.RelativeBudgets
+	if b.Retry != nil {
+		r := *b.Retry
+		b.Retry = &r
+	}
+	if b.Hedge != nil {
+		h := *b.Hedge
+		b.Hedge = &h
+	}
+	return g.rev, b
+}
+
+// ApplyRelativeBudgets replaces both rules with the same revision and
+// persistence checks as [Manager.Apply]. Existing credit is capped at the
+// new burst. Removing a rule or setting Percent to zero clears its credit.
+func (m *Manager) ApplyRelativeBudgets(rev string, input RelativeBudgets) error {
+	return m.apply(rev, func(c *configFile) { c.RelativeBudgets = input })
+}
+
+// Work in hundredths to keep percentage boundaries exact. Balances are
+// bounded by 360000 and protected by the same lock as route admission.
+const attemptCost = 100
+
+type relativeCredit struct {
+	retry, hedge int
+}
+
+func (b *RelativeBudget) capCredit(balance int) int {
+	if b == nil || b.Percent == 0 {
+		return 0
+	}
+	return min(balance, b.Burst*attemptCost)
+}
+
+func (c *relativeCredit) resize(b RelativeBudgets) {
+	c.retry = b.Retry.capCredit(c.retry)
+	c.hedge = b.Hedge.capCredit(c.hedge)
+}
+
+func (c *relativeCredit) earn(b RelativeBudgets) {
+	if b.Retry != nil {
+		c.retry = b.Retry.capCredit(c.retry + b.Retry.Percent)
+	}
+	if b.Hedge != nil {
+		c.hedge = b.Hedge.capCredit(c.hedge + b.Hedge.Percent)
+	}
+}
+
+func (s *managerState) spendRelative(global, host *int) bool {
+	if *global < attemptCost || *host < attemptCost {
+		s.suppressed++
+		return false
+	}
+	*global -= attemptCost
+	*host -= attemptCost
+	return true
+}
+
+func (s *managerState) spendHedge(d *destination) bool {
+	if s.relative.Hedge == nil {
+		return s.spendFixed(d)
+	}
+	return s.spendRelative(&s.credit.hedge, &d.credit.hedge)
+}
+
+type admission uint8
+
+const (
+	primary admission = iota
+	prepaidRetry
+	pendingRetry
+	deniedRetry
+)
+
+// Preserve the original charge before queueing in fixed mode. In relative
+// mode check early, then debit at route selection so a failed slot wait or
+// an open circuit cannot consume credit. Another retry can win the race.
+func (s *managerState) prepareRetry(d *destination) admission {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.relative.Retry == nil {
+		if s.spendFixed(d) {
+			return prepaidRetry
+		}
+		return deniedRetry
+	}
+	if s.credit.retry < attemptCost || d.credit.retry < attemptCost {
+		s.suppressed++
+		return deniedRetry
+	}
+	return pendingRetry
+}
+
+// Called under the manager lock when a route and both slots are available.
+func (s *managerState) account(d *destination, kind admission) bool {
+	switch kind {
+	case primary:
+		s.credit.earn(s.relative)
+		d.credit.earn(s.relative)
+		return true
+	case pendingRetry:
+		// The rule may have changed while queued.
+		if s.relative.Retry == nil {
+			return s.spendFixed(d)
+		}
+		return s.spendRelative(&s.credit.retry, &d.credit.retry)
+	}
+	return kind == prepaidRetry
+}

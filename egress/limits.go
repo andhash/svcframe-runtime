@@ -17,6 +17,7 @@ type destination struct {
 	inFlight  int
 	waiters   list.List // FIFO of chan struct{}
 	budget    bucket
+	credit    relativeCredit
 }
 
 func (d *destination) admit() {
@@ -95,14 +96,18 @@ func (b *bucket) resize(now time.Time, oldRate, newRate int) {
 	b.tokens = min(b.tokens, float64(newRate))
 }
 
-func (s *managerState) setLimits(c Configuration) {
+func (s *managerState) setLimits(c configFile) {
 	changed := c.Parallel != s.parallel || c.AIMD != s.aimd
-	if c.RetryPerMinute == s.rate && !changed {
+	if c.RetryPerMinute == s.rate && !changed &&
+		s.relative.Retry.equal(c.RelativeBudgets.Retry) && s.relative.Hedge.equal(c.RelativeBudgets.Hedge) {
 		return
 	}
 	now := time.Now()
+	s.relative = c.RelativeBudgets
+	s.credit.resize(s.relative)
 	s.budget.resize(now, s.rate, c.RetryPerMinute)
 	for _, d := range s.hosts {
+		d.credit.resize(s.relative)
 		d.budget.resize(now, min(s.rate, 10), min(c.RetryPerMinute, 10))
 		if changed {
 			// A new ceiling bounds a learned limit without erasing it.
@@ -136,14 +141,8 @@ func (s *managerState) target(host string) *destination {
 	return d
 }
 
-func (s *managerState) retryAllowed(d *destination) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.spendRetry(d)
-}
-
 // The caller holds mu. Hedges reserve capacity and spend credit atomically.
-func (s *managerState) spendRetry(d *destination) bool {
+func (s *managerState) spendFixed(d *destination) bool {
 	now := time.Now()
 	s.budget.refill(now, s.rate)
 	d.budget.refill(now, min(s.rate, 10))

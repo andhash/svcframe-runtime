@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.4.0
+go get github.com/andhash/svcframe-runtime@v0.4.1
 ```
 
 | Import path | Go package | Use for |
@@ -105,7 +105,7 @@ Existing configurations keep fixed limits and Go struct literals work unchanged.
 
 ## Hedge a slow read
 
-In v0.4.0, [`egress.RunHedged`](docs/egress.md#hedge-a-slow-read) can
+[`egress.RunHedged`](docs/egress.md#hedge-a-slow-read) can
 start one delayed copy of a request and return the first successful result.
 Use it only for operations safe to run concurrently. Set `ReplaySafe: true`
 and allow at least two attempts in the policy. `Manager.Run` remains
@@ -114,6 +114,11 @@ sequential. Try the [loopback example](egress/example_test.go).
 ```sh
 go test -v -count=1 -run '^ExampleRunHedged$' ./egress
 ```
+
+In v0.4.1, [relative budgets](docs/egress.md#relative-budgets) can give
+retries and hedges separate shares of primary traffic. For example, a 5%
+hedge budget earns one copy per 20 primary attempts. Existing configurations
+keep the shared per-minute budget.
 
 ## Metrics and tracing
 
@@ -182,13 +187,14 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...
 
 go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=30s .
 go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=30s ./egress
+go test -run='^$' -fuzz='^FuzzRelativeBudgets$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzAIMD$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=30s ./egress
 (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=30s .)
 ```
 
 Benchmarks measure readiness and protected requests, serial and parallel
-egress calls with fixed and adaptive limits, a fast primary with hedging
+egress calls with fixed limits, adaptive limits and relative budgets, a fast primary with hedging
 enabled, and OpenTelemetry collection
 with 1 and 512 destinations.
 CI logs timings and allocations without imposing a timing threshold.

@@ -87,10 +87,11 @@ jobs:
           GOBIN="$RUNNER_TEMP" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$RUNNER_TEMP/govulncheck" -test ./...
           (cd telemetry && "$RUNNER_TEMP/govulncheck" -test ./...)
-      - name: Fuzz JSON, egress configuration, AIMD, failure windows and HTTP instrumentation
+      - name: Fuzz JSON, egress configuration, budgets, AIMD, failure windows and HTTP instrumentation
         run: |
           go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=5s -parallel=2 .
           go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=5s -parallel=2 ./egress
+          go test -run='^$' -fuzz='^FuzzRelativeBudgets$' -fuzztime=5s -parallel=2 ./egress
           go test -run='^$' -fuzz='^FuzzAIMD$' -fuzztime=5s -parallel=2 ./egress
           go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=5s -parallel=2 ./egress
           (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=5s -parallel=2 .)

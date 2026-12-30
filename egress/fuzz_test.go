@@ -11,6 +11,7 @@ import (
 // Validation fills in defaults. A saved policy must still validate and
 // have the same revision after a reload.
 func FuzzConfig(f *testing.F) {
+	f.Add([]byte(`{"relative_budgets":{"retry":{"percent":10,"burst":3},"hedge":{"percent":5}}}`))
 	f.Add([]byte(`{"aimd":{"enabled":true,"min_limit":2,"success_threshold":5,"decrease_percent":25,"target_latency_ms":500}}`))
 	f.Add([]byte(`{"policies":{"api":{"mode":"system"}},"failure_windows":{"api":{"size":100,"seconds":30,"min_samples":20,"failure_percent":50}}}`))
 	f.Add([]byte(`{}`))
@@ -21,7 +22,7 @@ func FuzzConfig(f *testing.F) {
 		if len(data) > 64<<10 {
 			return
 		}
-		var c Configuration
+		var c configFile
 		if json.Unmarshal(data, &c) != nil || c.validate(nil) != nil {
 			return
 		}
@@ -34,7 +35,7 @@ func FuzzConfig(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var next Configuration
+		var next configFile
 		if err = json.Unmarshal(raw, &next); err != nil {
 			t.Fatal(err)
 		}

@@ -42,7 +42,11 @@ func TestLocalControlContract(t *testing.T) {
 		},
 	}}
 	defer client.CloseIdleConnections()
-	var settings egress.Configuration
+	type config struct {
+		egress.Configuration
+		Budgets egress.RelativeBudgets `json:"relative_budgets"`
+	}
+	var settings config
 	var limits []egress.AdaptiveLimit
 	call := func(method, body string, status int) string {
 		t.Helper()
@@ -58,7 +62,7 @@ func TestLocalControlContract(t *testing.T) {
 		var data struct {
 			Revision string                 `json:"revision"`
 			Error    string                 `json:"error"`
-			Config   egress.Configuration   `json:"config"`
+			Config   config                 `json:"config"`
 			Limits   []egress.AdaptiveLimit `json:"adaptive_limits"`
 		}
 		if err = json.NewDecoder(resp.Body).Decode(&data); err != nil {
@@ -136,6 +140,32 @@ func TestLocalControlContract(t *testing.T) {
 	}
 	if got, c := saved.Configuration(); got != rev || c.AIMD != settings.AIMD || len(saved.AdaptiveLimits()) != 0 {
 		t.Fatal("restart must restore settings only", got, c)
+	}
+	withoutBudgets := rev
+	put(`,"relative_budgets":{"retry":{"percent":101}}`, 400)
+	put(`,"relative_budgets":{"hedge":{"percent":5,"typo":1}}`, 400)
+	rev = put(`,"relative_budgets":{"retry":{"percent":10,"burst":2},"hedge":{"percent":5}}`, 200)
+	if rev == withoutBudgets || call("GET", "", 200) != rev || settings.Budgets.Retry == nil || settings.Budgets.Hedge == nil ||
+		settings.Budgets.Retry.Burst != 2 || settings.Budgets.Hedge.Percent != 5 || !settings.AIMD.Enabled || len(settings.FailureWindows) != 1 {
+		t.Fatal("GET lost relative budgets or existing settings", settings)
+	}
+	if put("", 200) != rev || settings.Budgets.Retry == nil || settings.Budgets.Hedge == nil {
+		t.Fatal("legacy update dropped budgets")
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, b := saved.RelativeBudgets(); r != rev || b.Retry == nil || b.Hedge == nil || *b.Retry != *settings.Budgets.Retry || *b.Hedge != *settings.Budgets.Hedge {
+		t.Fatal("restart lost relative budgets")
+	}
+	rev = put(`,"relative_budgets":{"hedge":{"percent":0}}`, 200)
+	if settings.Budgets.Retry != nil || settings.Budgets.Hedge == nil || settings.Budgets.Hedge.Percent != 0 {
+		t.Fatal("rule replacement", settings)
+	}
+	rev = put(`,"relative_budgets":{}`, 200)
+	if rev != withoutBudgets || settings.Budgets != (egress.RelativeBudgets{}) {
+		t.Fatal("failed to restore fixed budgets")
 	}
 	rev = put(`,"aimd":{}`, 200)
 	if rev != before || settings.AIMD.Enabled || limits != nil {

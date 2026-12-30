@@ -10,6 +10,8 @@
 // before returning. Replays require an explicit opt-in via [Options].
 // For operations safe to duplicate concurrently, [RunHedged] can start
 // one delayed copy and return the first successful result.
+// [RelativeBudgets] optionally limits retries and hedges as independent
+// percentages of primary traffic.
 //
 // [Manager.View] exposes a snapshot of settings and diagnostics. A service
 // can optionally expose this state over a Unix socket with [Manager.Listen].
@@ -88,15 +90,21 @@ type Settings struct {
 	FailureWindows map[string]FailureWindow `json:"failure_windows,omitempty"`
 }
 
-// Configuration is the complete settings file. It extends [Settings] with
-// optional adaptive concurrency. The zero AIMD value keeps fixed limits
-// and the original JSON representation.
+// Configuration extends [Settings] with optional adaptive concurrency.
+// Zero AIMD keeps fixed limits. Use [Manager.RelativeBudgets] to inspect
+// the optional relative_budgets field separately.
 type Configuration struct {
 	Settings
 	AIMD AIMDConfig `json:"aimd,omitzero"`
 }
 
-func (s *Configuration) validate(local []string) error {
+// Embedding preserves the v0.4.0 public struct and its positional literals.
+type configFile struct {
+	Configuration
+	RelativeBudgets RelativeBudgets `json:"relative_budgets,omitzero"`
+}
+
+func (s *configFile) validate(local []string) error {
 	if err := s.Config.validate(local); err != nil {
 		return err
 	}
@@ -108,7 +116,10 @@ func (s *Configuration) validate(local []string) error {
 			return fmt.Errorf("failure window for %q: %w", name, err)
 		}
 	}
-	return s.AIMD.validate(s.Parallel)
+	if err := s.AIMD.validate(s.Parallel); err != nil {
+		return err
+	}
+	return s.RelativeBudgets.validate()
 }
 
 // LocalIPs enumerates assignable unicast addresses in this service's namespace.
@@ -228,14 +239,15 @@ var ErrInUse = errors.New("policy still in use")
 // ErrPolicy indicates that the requested policy is unavailable or disabled.
 var ErrPolicy = errors.New("network policy unavailable")
 
-// Open loads JSON [Configuration] (including [Settings] and [Config] files) from path.
+// Open loads JSON [Configuration] with optional relative_budgets
+// ([RelativeBudgets]) from path. [Settings] and [Config] files also work.
 // A missing file starts with an empty, disabled configuration. An empty
 // path keeps settings in memory.
 // If supplied, used returns policy names referenced by the application.
 // [Manager.Apply] checks those names before publishing a change.
 func Open(path string, used func() []string) (*Manager, error) {
 	m := &Manager{path: path, used: used}
-	var c Configuration
+	var c configFile
 	c.Addresses = map[string]Address{}
 	c.Policies = map[string]Policy{}
 	if path != "" {
@@ -289,7 +301,7 @@ func (m *Manager) Names() []string {
 	slices.Sort(names)
 	return names
 }
-func revision(c Configuration) string {
+func revision(c configFile) string {
 	b, _ := json.Marshal(c)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
@@ -301,11 +313,11 @@ func (m *Manager) Settings() (revision string, settings Settings) {
 	return rev, c.Settings
 }
 
-// Configuration returns the revision and an editable copy of all settings
-// from one snapshot. Pass both to [Manager.ApplyConfiguration] to edit AIMD.
+// Configuration returns the revision, base settings, windows and AIMD.
+// [Manager.ApplyConfiguration] preserves optional relative budgets.
 func (m *Manager) Configuration() (revision string, config Configuration) {
 	g := m.current.Load()
-	c := g.cfg
+	c := g.cfg.Configuration
 	c.Config = cloneConfig(c.Config)
 	c.FailureWindows = make(map[string]FailureWindow, len(g.cfg.FailureWindows))
 	maps.Copy(c.FailureWindows, g.cfg.FailureWindows)
@@ -318,52 +330,55 @@ func (m *Manager) Configuration() (revision string, config Configuration) {
 func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 
 // Apply replaces the base configuration if rev matches the current revision.
-// It retains AIMD and failure windows for policies that still exist.
+// It retains relative budgets, AIMD and windows for surviving policies.
 // It validates enabled addresses against [LocalIPs] and checks for policies
 // in use. A file-backed manager saves changes before publishing them.
 // Routes retain their health and counters while the source IP remains in use.
 // New limits apply to queued attempts and account for work already running.
 // Changing the retry rate preserves available credit up to the new capacity.
 func (m *Manager) Apply(rev string, input Config) error {
-	return m.apply(rev, Settings{Config: input}, true, nil)
+	return m.apply(rev, func(c *configFile) { c.replaceConfig(input) })
+}
+
+func (c *configFile) replaceConfig(input Config) {
+	c.Config = input
+	c.FailureWindows = maps.Clone(c.FailureWindows)
+	for name := range c.FailureWindows {
+		if _, ok := input.Policies[name]; !ok {
+			delete(c.FailureWindows, name)
+		}
+	}
 }
 
 // ApplySettings replaces the base configuration and failure windows while
-// preserving AIMD, with the same checks as [Manager.Apply].
+// preserving AIMD and relative budgets, with the same checks as [Manager.Apply].
 // Remove a policy's window entry to restore consecutive-failure detection.
 func (m *Manager) ApplySettings(rev string, input Settings) error {
-	return m.apply(rev, input, false, nil)
+	return m.apply(rev, func(c *configFile) { c.Settings = input })
 }
 
-// ApplyConfiguration replaces all settings atomically with the same checks
-// as [Manager.Apply]. Set AIMD to [AIMDConfig]{} to restore fixed limits.
+// ApplyConfiguration replaces the base settings, windows and AIMD atomically
+// while preserving relative budgets. Set AIMD to zero to restore fixed limits.
 func (m *Manager) ApplyConfiguration(rev string, input Configuration) error {
-	return m.apply(rev, input.Settings, false, &input.AIMD)
+	return m.apply(rev, func(c *configFile) { c.Configuration = input })
 }
 
-func (m *Manager) apply(rev string, input Settings, keepWindows bool, aimd *AIMDConfig) error {
+// edit replaces fields on a shallow copy. Never mutate shared maps or
+// pointers in place. Serialization detaches all fields before validation.
+func (m *Manager) apply(rev string, edit func(*configFile)) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.current.Load()
 	if old.rev != rev {
 		return ErrConflict
 	}
-	if keepWindows {
-		input.FailureWindows = maps.Clone(old.cfg.FailureWindows)
-		for name := range input.FailureWindows {
-			if _, ok := input.Policies[name]; !ok {
-				delete(input.FailureWindows, name)
-			}
-		}
-	}
-	if aimd == nil {
-		aimd = &old.cfg.AIMD
-	}
-	raw, err := json.Marshal(Configuration{Settings: input, AIMD: *aimd})
+	input := old.cfg
+	edit(&input)
+	raw, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	var c Configuration
+	var c configFile
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return err
 	}

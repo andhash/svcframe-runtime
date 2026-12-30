@@ -3,7 +3,7 @@
 [Overview](../README.md) · [HTTP](http.md) · [Outbound requests](egress.md) · [Runnable example](../telemetry/examples/service/main.go)
 
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry)
-requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.4.0.
+requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.4.1.
 The root module and `egress` still use only the standard library.
 Install telemetry separately in your application.
 
@@ -124,7 +124,7 @@ started with the original `manager.Run`. No polling goroutine is needed.
 | `svcframe.egress.operation.duration` | `svcframe_egress_operation_duration_seconds` | End-to-end operation histogram by `outcome` |
 | `svcframe.egress.attempts` | `svcframe_egress_attempts_total` | Callback count by `outcome` and `retry` |
 | `svcframe.egress.routes` | `svcframe_egress_routes` | Current number of routes by `state`, including zero counts |
-| `svcframe.egress.suppressed_retries` | `svcframe_egress_suppressed_retries_total` | Cumulative retries denied by a budget |
+| `svcframe.egress.suppressed_retries` | `svcframe_egress_suppressed_retries_total` | Cumulative retries and hedges denied by a fixed or relative budget |
 
 Use `_count` on either histogram for request or operation counts. For example,
 the following PromQL expressions show the p95 HTTP latency per route in
