@@ -5,11 +5,13 @@ package egress
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 // Validation fills in defaults. A saved policy must still validate and
 // have the same revision after a reload.
 func FuzzConfig(f *testing.F) {
+	f.Add([]byte(`{"policies":{"api":{"mode":"system"}},"failure_windows":{"api":{"size":100,"seconds":30,"min_samples":20,"failure_percent":50}}}`))
 	f.Add([]byte(`{}`))
 	f.Add([]byte(`{"enabled":true,"policies":{"api":{"mode":"system","deadline_ms":50}}}`))
 	f.Add([]byte(`{"addresses":{"a":{"ip":"127.0.0.1","enabled":true},"b":{"ip":"::1","enabled":true}},"policies":{"api":{"mode":"failover","addresses":["a","b"]}}}`))
@@ -18,7 +20,7 @@ func FuzzConfig(f *testing.F) {
 		if len(data) > 64<<10 {
 			return
 		}
-		var c Config
+		var c Settings
 		if json.Unmarshal(data, &c) != nil || c.validate(nil) != nil {
 			return
 		}
@@ -31,7 +33,7 @@ func FuzzConfig(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var next Config
+		var next Settings
 		if err = json.Unmarshal(raw, &next); err != nil {
 			t.Fatal(err)
 		}
@@ -40,6 +42,45 @@ func FuzzConfig(f *testing.F) {
 		}
 		if revision(c) != revision(next) {
 			t.Fatal("normalization changed the revision on reload")
+		}
+	})
+}
+
+// Compare the ring with a plain log scanned from newest to oldest.
+func FuzzFailureWindow(f *testing.F) {
+	f.Add([]byte{3, 0, 2, 49, 1, 0, 1, 0, 0, 1})
+	f.Add([]byte{2, 5, 1, 99, 1, 11, 3, 0, 1, 9})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 5 || len(data) > 1024 {
+			return
+		}
+		size := 1 + int(data[0])%64
+		w := FailureWindow{
+			Size: size, Seconds: int(data[1]) % 31,
+			MinSamples: 1 + int(data[2])%size, FailurePercent: 1 + int(data[3])%100,
+		}
+		var h failureHistory
+		var log []windowSample
+		now := time.Unix(0, 0)
+		for i, b := range data[4:] {
+			now = now.Add(time.Duration(b>>1) * time.Second)
+			failed := b&1 != 0
+			got := h.add(w, now, failed)
+			log = append(log, windowSample{now, failed})
+			n, failures := 0, 0
+			for j := i; j >= 0 && n < w.Size; j-- {
+				if w.Seconds > 0 && now.Unix()-log[j].at.Unix() >= int64(w.Seconds) {
+					break
+				}
+				n++
+				if log[j].failed {
+					failures++
+				}
+			}
+			want := n >= w.MinSamples && failures*100/n >= w.FailurePercent
+			if got != want || h.failures != failures || h.count != n || len(h.samples) > w.Size {
+				t.Fatalf("step %d: ring %d/%d trip=%v, log %d/%d trip=%v", i, h.failures, h.count, got, failures, n, want)
+			}
 		}
 	})
 }

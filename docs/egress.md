@@ -213,6 +213,69 @@ Limits and route health are shared across live configuration updates.
 See [what survives a live update](control.md#what-survives-a-live-update)
 for details on queued attempts, rate changes and address replacement.
 
+## Sliding failure windows
+
+The default breaker uses `failure_threshold`. To catch intermittent
+failures, add an entry in the top-level `failure_windows` map for an
+existing policy. The following file enables a window for `catalog` only.
+
+```json
+{
+  "enabled": true,
+  "policies": {
+    "catalog": {"mode": "system"},
+    "billing": {"mode": "system"}
+  },
+  "failure_windows": {
+    "catalog": {"size": 100, "seconds": 30, "min_samples": 20, "failure_percent": 50}
+  }
+}
+```
+
+For each destination and source IP, `catalog` retains the last 100
+eligible attempts younger than 30 seconds. Once at least 20 remain,
+the circuit opens when at least half failed. Ten failures in twenty
+observations meet this threshold even if successes alternate with failures.
+The comparison uses exact counts, with no percentage rounding.
+
+| Field | Range | Meaning |
+| --- | --- | --- |
+| `size` | 1–1024 | Maximum eligible attempts retained per policy and route |
+| `seconds` | 0–86400 | Optional age limit. Zero or omission uses count only |
+| `min_samples` | 1–`size` | Minimum sample before evaluating the rate |
+| `failure_percent` | 1–100 | Inclusive threshold for opening the circuit |
+
+Attempts enter the window in completion order while the route is closed.
+Each successful attempt or network route failure contributes one sample.
+Cancellation, waiting for a connection, HTTP error statuses and application
+errors contribute none. A success that completes the minimum sample can
+open the circuit for subsequent calls. The successful result still returns
+to the caller. Look for `open_failure_rate` in `View.Events`.
+
+Each policy calculates its own rate, even when two policies use the same
+source. An open circuit protects that physical route across policies.
+The window replaces only the opening threshold. Recovery probes and
+cooldowns still follow `circuit_breaker`. After recovery, sampling starts
+from an empty window. Live edits to other settings preserve the sample.
+
+To enable the same window on an existing policy in Go, use
+[Manager.ApplySettings](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.ApplySettings).
+
+```go
+rev, settings := m.Settings()
+settings.FailureWindows["catalog"] = egress.FailureWindow{
+    Size: 100, Seconds: 30, MinSamples: 20, FailurePercent: 50,
+}
+if err := m.ApplySettings(rev, settings); err != nil {
+    return err
+}
+```
+
+To restore the consecutive-failure rule, fetch a fresh snapshot, call
+`delete(settings.FailureWindows, "catalog")` and apply it. Before rolling
+back to v0.1.x, clear all window entries so the older strict JSON decoder
+can load the file.
+
 ## HTTP client requirements
 
 Use nil for `http.DefaultClient` or reuse a client backed by a standard

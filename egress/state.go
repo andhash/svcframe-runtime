@@ -94,7 +94,7 @@ func (s *managerState) record(e Event) {
 // source back in the current view.
 type generation struct {
 	*managerState
-	cfg     Config
+	cfg     Settings
 	rev     string
 	retired bool
 	pools   map[poolKey]*http.Transport
@@ -104,10 +104,11 @@ type generation struct {
 
 type policyPath struct {
 	sources []string
-	active  map[string]string // host -> last successful source
+	active  map[string]string         // host -> last successful source
+	windows map[string]*sourceWindows // source IP -> per-destination windows
 }
 
-func (s *managerState) newGeneration(c Config, old *generation) *generation {
+func (s *managerState) newGeneration(c Settings, old *generation) *generation {
 	g := &generation{
 		managerState: s,
 		cfg:          c,
@@ -137,6 +138,16 @@ func (s *managerState) newGeneration(c Config, old *generation) *generation {
 		var prev policyPath
 		if old != nil {
 			prev = old.paths[name]
+		}
+		if spec, ok := c.FailureWindows[name]; ok {
+			path.windows = make(map[string]*sourceWindows, len(path.sources))
+			for _, ip := range path.sources {
+				w := prev.windows[ip]
+				if w == nil || w.spec != spec {
+					w = &sourceWindows{spec: spec, hosts: make(map[string]*failureHistory)}
+				}
+				path.windows[ip] = w
+			}
 		}
 		// Share late completions for an unchanged path. After a rebind,
 		// carry over valid selections without letting old calls undo it.
@@ -191,7 +202,8 @@ func (g *generation) pick(host, policy string, skip map[string]bool) lease {
 func (g *generation) finish(l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now().UTC()
+	completed := time.Now()
+	now := completed.UTC()
 	r := l.route
 	if result.reason == "canceled" {
 		if l.probe && r.epoch == l.epoch {
@@ -214,12 +226,22 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 	}
 	r.probing = false
 	event := Event{At: now, Host: r.Host, Policy: policy, From: r.Address}
-	if result.link {
-		r.failures++
-		r.recoveries = 0
-		if !l.probe && r.failures < b.Failure {
-			return
+	path := g.paths[policy]
+	trip := result.link
+	reason := result.reason
+	if !l.probe {
+		if w := path.windows[r.Address]; w != nil {
+			// HTTP statuses and application errors provide no evidence
+			// about route health. Neither consumes a window slot.
+			trip = (result.link || result.reason == "") && w.observe(r, completed, result.link)
+			reason = "failure_rate"
+		} else if result.link {
+			r.failures++
+			trip = r.failures >= b.Failure
 		}
+	}
+	if trip {
+		r.recoveries = 0
 		r.State = "open"
 		r.trips++
 		r.epoch++
@@ -229,9 +251,12 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 		// Bounded exponential cooldown with jitter. Only live traffic probes recovery.
 		delay := min(int64(b.MaxCooldown), int64(b.Cooldown)<<min(20, r.trips-1))
 		r.Until = now.Add(time.Duration(float64(time.Second) * float64(delay) * (0.9 + 0.1*rand.Float64())))
-		event.Reason = "open_" + result.reason
+		event.Reason = "open_" + reason
 		g.record(event)
-		return
+		// A success can complete the minimum sample. Keep its selection.
+		if result.reason != "" {
+			return
+		}
 	}
 	// Auth failures, malformed payloads and throttling never trigger IP rotation.
 	// They also cannot establish that the application recovered.
@@ -259,7 +284,6 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 		r.trips = 0
 		r.epoch++
 	}
-	path := g.paths[policy]
 	previous := path.active[r.Host]
 	// The very first request may already need the backup.
 	if previous == "" && len(path.sources) > 1 {
@@ -274,7 +298,13 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 
 // View returns a snapshot that the caller can edit without changing live
 // settings. Pass the snapshot's Revision and edited Config to [Manager.Apply].
+// Use [Manager.Settings] to inspect or edit optional failure windows.
 func (m *Manager) View() View {
+	v, _ := m.view()
+	return v
+}
+
+func (m *Manager) view() (View, map[string]FailureWindow) {
 	v := View{Local: LocalIPs(), Routes: []Route{}, Active: []Target{}, Events: []Event{}}
 	// Sample the revision and live data under the same lock as publication.
 	m.state.mu.Lock()
@@ -299,7 +329,7 @@ func (m *Manager) View() View {
 		}
 	}
 	m.state.mu.Unlock()
-	v.Config = cloneConfig(g.cfg)
+	v.Config = cloneConfig(g.cfg.Config)
 	sort.Slice(v.Routes, func(i, j int) bool {
 		a, b := v.Routes[i], v.Routes[j]
 		return a.Host < b.Host || a.Host == b.Host && a.Address < b.Address
@@ -308,5 +338,5 @@ func (m *Manager) View() View {
 		a, b := v.Active[i], v.Active[j]
 		return a.Host < b.Host || a.Host == b.Host && a.Policy < b.Policy
 	})
-	return v
+	return v, g.cfg.FailureWindows
 }

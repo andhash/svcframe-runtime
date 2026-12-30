@@ -42,6 +42,7 @@ func TestLocalControlContract(t *testing.T) {
 		},
 	}}
 	defer client.CloseIdleConnections()
+	var settings egress.Settings
 	call := func(method, body string, status int) string {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, "http://local/egress", strings.NewReader(body))
@@ -54,8 +55,9 @@ func TestLocalControlContract(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		var data struct {
-			Revision string `json:"revision"`
-			Error    string `json:"error"`
+			Revision string          `json:"revision"`
+			Error    string          `json:"error"`
+			Config   egress.Settings `json:"config"`
 		}
 		if err = json.NewDecoder(resp.Body).Decode(&data); err != nil {
 			t.Fatal(err)
@@ -63,6 +65,7 @@ func TestLocalControlContract(t *testing.T) {
 		if resp.StatusCode != status || (status == 409 && data.Error != "egress_changed") || (status == 200 && data.Revision == "") {
 			t.Fatalf("%s returned %d %+v", method, resp.StatusCode, data)
 		}
+		settings = data.Config
 		return data.Revision
 	}
 	old := call("GET", "", 200)
@@ -86,5 +89,29 @@ func TestLocalControlContract(t *testing.T) {
 	}
 	if len(saved.View().Routes) != 0 {
 		t.Fatal("process-local counters leaked into the saved configuration")
+	}
+
+	// Window settings round-trip through the wire contract and the file.
+	put := func(windows string, status int) string {
+		return call("PUT", `{"revision":"`+rev+`","config":{"enabled":true,"policies":{"web":{"mode":"system"}}`+windows+`}}`, status)
+	}
+	put(`,"failure_windows":{"web":{"size":2,"min_samples":3,"failure_percent":50}}`, 400)
+	put(`,"failure_windows":{"web":{"size":3,"min_samples":2,"failure_percent":50,"typo":1}}`, 400)
+	rev = put(`,"failure_windows":{"web":{"size":3,"min_samples":2,"failure_percent":50}}`, 200)
+	if call("GET", "", 200) != rev || settings.FailureWindows["web"].Size != 3 || !settings.Enabled {
+		t.Fatal("GET lost window or base settings")
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, s := saved.Settings(); got != rev || s.FailureWindows["web"] != settings.FailureWindows["web"] {
+		t.Fatal("window settings did not survive restart")
+	}
+	if put("", 200) != rev || len(settings.FailureWindows) != 1 {
+		t.Fatal("legacy PUT dropped the window")
+	}
+	if put(`,"failure_windows":{}`, 200) == rev || len(settings.FailureWindows) != 0 {
+		t.Fatal("explicit empty map did not clear the window")
 	}
 }

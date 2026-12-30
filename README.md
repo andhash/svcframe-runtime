@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.1.7
+go get github.com/andhash/svcframe-runtime@v0.2.0
 ```
 
 | Import path | Go package | Use for |
@@ -92,6 +92,12 @@ See the [outbound guide](docs/egress.md) to choose between system
 routing, a fixed source IP and failover. To change a running service's
 policies, follow the [Unix socket walkthrough](docs/control.md).
 
+By default the circuit breaker opens after two consecutive route failures.
+In v0.2.0 a policy can opt into a [sliding failure window](docs/egress.md#sliding-failure-windows)
+to detect intermittent outages. For example, count up to 100 attempts
+in the last 30 seconds and open at 50% failures after at least 20 samples.
+Existing configurations and Go struct literals work unchanged.
+
 ## Metrics and tracing
 
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry) instruments HTTP handlers,
@@ -159,6 +165,7 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...
 
 go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=30s .
 go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=30s ./egress
+go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=30s ./egress
 (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=30s .)
 ```
 

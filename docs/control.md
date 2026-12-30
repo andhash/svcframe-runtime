@@ -68,11 +68,19 @@ Both responses use `application/json` and `Cache-Control: no-store`.
 The PUT body has a 64 KiB limit including the wrapper. Unknown struct
 fields and additional JSON values are rejected.
 
-**PUT replaces the entire configuration.** Keep the revision and config
+**PUT replaces the base configuration.** Keep the revision and config
 from the same GET. Edit that config and submit both fields. Omitted
 policies can disappear. A normalized configuration identical to the
 current one leaves its revision unchanged. Treat the revision as an opaque
 string, independent of the application's `Runtime.Revision`.
+
+From v0.2.0, `config.failure_windows` optionally contains
+[failure windows](egress.md#sliding-failure-windows) keyed by policy.
+An omitted map preserves windows for retained policies so existing clients
+can still edit limits. A supplied object replaces the map. Send `{}` to
+disable all windows. A window for an unknown policy returns `400`.
+Window settings participate in the revision. The field is absent from
+responses and saved files when no windows are enabled.
 
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
@@ -84,7 +92,7 @@ string, independent of the application's `Runtime.Revision`.
 ## Embed the manager
 
 - `egress.Open("", used)` stores settings in memory. A non-empty path
-  points to a JSON [Config](egress.md#choose-a-source-address) file.
+  points to a JSON [settings file](egress.md#choose-a-source-address).
   A missing file starts with an empty disabled configuration. Create
   the parent directory before saving. An invalid existing file makes
   `Open` fail.
@@ -92,9 +100,11 @@ string, independent of the application's `Runtime.Revision`.
   that enabled IPs are assigned locally. A bound route never silently
   falls back to system routing.
 - `m.Apply(view.Revision, config)` checks for a stale revision
-  (`ErrConflict`) and validates a full replacement. For a changed
+  (`ErrConflict`) and keeps existing windows for retained policies.
+  Use `m.Settings()` and `m.ApplySettings(rev, settings)` for a full
+  replacement including windows. For a changed
   file-backed config, it writes and syncs a temporary file before renaming
-  it into place and publishing the change. The file stores only `Config`
+  it into place and publishing the change. The file stores only settings
   and has a 64 KiB limit. Editing it externally does not reload the manager.
 - The optional `used func() []string` returns policy names referenced
   by the application. `Apply` returns `ErrInUse` if the replacement
@@ -143,6 +153,10 @@ pools. They share the following state with new operations.
   source drops its routes from the current view. An IP added later starts
   with fresh health. Active selections survive while the named policy
   still includes the selected source.
+- **Failure windows** keep samples when the policy name, physical source
+  and window settings are unchanged. Changing a window starts a new sample
+  for that policy while preserving route counters and any open circuit.
+  Restarting the process clears samples.
 - **Concurrency** includes attempts admitted before the update. Lowering
   `max_parallel_per_host` lets existing work finish and queues new attempts
   until usage falls below the limit. Raising it admits waiting attempts

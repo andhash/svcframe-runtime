@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -44,7 +45,8 @@ type Address struct {
 // Breaker controls when a route opens and how live traffic probes recovery.
 // The zero value selects defaults of two failures, two successful probes,
 // a 30-second cooldown and a maximum cooldown of 1800 seconds. To override
-// the defaults, set all four fields.
+// the defaults, set all four fields. With a [FailureWindow], the failure
+// percentage replaces Failure. Recovery and cooldowns still apply.
 type Breaker struct {
 	Failure     int `json:"failure_threshold"`
 	Recovery    int `json:"recovery_threshold"`
@@ -73,6 +75,29 @@ type Config struct {
 	Policies       map[string]Policy  `json:"policies"`
 	RetryPerMinute int                `json:"retries_per_minute"`
 	Parallel       int                `json:"max_parallel_per_host"`
+}
+
+// Settings extends [Config] without changing existing Go struct literals or
+// legacy JSON. FailureWindows is keyed by policy name. Policies without an
+// entry retain the consecutive-failure rule in [Breaker].
+type Settings struct {
+	Config
+	FailureWindows map[string]FailureWindow `json:"failure_windows,omitempty"`
+}
+
+func (s *Settings) validate(local []string) error {
+	if err := s.Config.validate(local); err != nil {
+		return err
+	}
+	for name, w := range s.FailureWindows {
+		if _, ok := s.Policies[name]; !ok {
+			return fmt.Errorf("failure window for unknown policy %q", name)
+		}
+		if err := w.validate(); err != nil {
+			return fmt.Errorf("failure window for %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // LocalIPs enumerates assignable unicast addresses in this service's namespace.
@@ -192,13 +217,14 @@ var ErrInUse = errors.New("policy still in use")
 // ErrPolicy indicates that the requested policy is unavailable or disabled.
 var ErrPolicy = errors.New("network policy unavailable")
 
-// Open loads a JSON [Config] from path. A missing file starts with an empty,
-// disabled configuration. An empty path keeps settings in memory.
+// Open loads JSON [Settings] (including legacy [Config] files) from path.
+// A missing file starts with an empty, disabled configuration. An empty
+// path keeps settings in memory.
 // If supplied, used returns policy names referenced by the application.
 // [Manager.Apply] checks those names before publishing a change.
 func Open(path string, used func() []string) (*Manager, error) {
 	m := &Manager{path: path, used: used}
-	c := Config{Addresses: map[string]Address{}, Policies: map[string]Policy{}}
+	c := Settings{Config: Config{Addresses: map[string]Address{}, Policies: map[string]Policy{}}}
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err == nil {
@@ -215,7 +241,7 @@ func Open(path string, used func() []string) (*Manager, error) {
 		return nil, err
 	}
 	m.state.hosts = make(map[string]*destination)
-	m.state.setLimits(c)
+	m.state.setLimits(c.Config)
 	m.current.Store(m.state.newGeneration(c, nil))
 	return m, nil
 }
@@ -250,31 +276,60 @@ func (m *Manager) Names() []string {
 	slices.Sort(names)
 	return names
 }
-func revision(c Config) string { b, _ := json.Marshal(c); return fmt.Sprintf("%x", sha256.Sum256(b)) }
+func revision(c Settings) string { b, _ := json.Marshal(c); return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
+// Settings returns the revision and an editable copy of all settings from
+// one snapshot. Pass both to [Manager.ApplySettings] to change windows.
+func (m *Manager) Settings() (revision string, settings Settings) {
+	g := m.current.Load()
+	windows := make(map[string]FailureWindow, len(g.cfg.FailureWindows))
+	maps.Copy(windows, g.cfg.FailureWindows)
+	return g.rev, Settings{Config: cloneConfig(g.cfg.Config), FailureWindows: windows}
+}
 
 // GuardBindings makes Apply acquire the lock used to edit policy references.
 // Set once before serving requests. Normal reads and HTTP operations never
 // acquire this lock. The used callback must not re-enter it.
 func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 
-// Apply replaces the entire configuration if rev matches the current revision.
+// Apply replaces the base configuration if rev matches the current revision.
+// It retains failure windows for policies that still exist.
 // It validates enabled addresses against [LocalIPs] and checks for policies
 // in use. A file-backed manager saves changes before publishing them.
 // Routes retain their health and counters while the source IP remains in use.
 // New limits apply to queued attempts and account for work already running.
 // Changing the retry rate preserves available credit up to the new capacity.
 func (m *Manager) Apply(rev string, input Config) error {
+	return m.apply(rev, Settings{Config: input}, true)
+}
+
+// ApplySettings replaces the complete configuration, including failure
+// windows, with the same revision and persistence checks as [Manager.Apply].
+// Remove a policy's window entry to restore consecutive-failure detection.
+func (m *Manager) ApplySettings(rev string, input Settings) error {
+	return m.apply(rev, input, false)
+}
+
+func (m *Manager) apply(rev string, input Settings, keepWindows bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.current.Load()
 	if old.rev != rev {
 		return ErrConflict
 	}
+	if keepWindows {
+		input.FailureWindows = maps.Clone(old.cfg.FailureWindows)
+		for name := range input.FailureWindows {
+			if _, ok := input.Policies[name]; !ok {
+				delete(input.FailureWindows, name)
+			}
+		}
+	}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	var c Config
+	var c Settings
 	if err = json.Unmarshal(raw, &c); err != nil {
 		return err
 	}
@@ -322,7 +377,7 @@ func (m *Manager) Apply(rev string, input Config) error {
 	}
 	m.state.mu.Lock()
 	next := m.state.newGeneration(c, old)
-	m.state.setLimits(c)
+	m.state.setLimits(c.Config)
 	next.record(Event{At: time.Now().UTC(), Reason: "configuration_changed"})
 	old.retired = true
 	m.current.Store(next)

@@ -26,6 +26,8 @@ type Update struct {
 // returns after startup. Use an absolute path of at most 100 bytes in an
 // existing directory with no group or other permissions. Cancel ctx to stop
 // the listener. Both methods return a [View] on success. PUT takes an [Update].
+// The config field in either direction can also include the failure_windows
+// map from [Settings]. Omit it to preserve windows or send {} to clear them.
 func (m *Manager) Listen(ctx context.Context, path string) error {
 	if !filepath.IsAbs(path) || len(path) > 100 {
 		return errors.New("invalid egress socket path")
@@ -68,10 +70,15 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodPut {
-		var update Update
+		var update struct {
+			Revision string   `json:"revision"`
+			Config   Settings `json:"config"`
+		}
 		err := svcframe.DecodeJSON(r.Body, &update, 64<<10)
 		if err == nil {
-			err = m.Apply(update.Revision, update.Config)
+			// A legacy controller cannot represent the optional map. An
+			// explicit empty object, unlike an omitted field, clears it.
+			err = m.apply(update.Revision, update.Config, update.Config.FailureWindows == nil)
 		}
 		if err != nil {
 			status, code := 400, "invalid_egress"
@@ -90,5 +97,13 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	json.NewEncoder(w).Encode(m.View())
+	v, windows := m.view()
+	if len(windows) == 0 {
+		json.NewEncoder(w).Encode(v)
+		return
+	}
+	json.NewEncoder(w).Encode(struct {
+		View
+		Config Settings `json:"config"`
+	}{v, Settings{Config: v.Config, FailureWindows: windows}})
 }
