@@ -157,6 +157,79 @@ A route failure can switch the **current** operation to a backup before
 the circuit breaker opens. Later operations start at the first eligible
 address again. A successful backup is not a permanent preference.
 
+## Hedge a slow read
+
+Hedging can reduce tail latency when an occasional slow request holds up
+an otherwise healthy service. It also adds load. Only hedge operations
+that are safe to execute **twice at the same time**. Cancellation cannot
+undo work the server has already accepted.
+
+Use [RunHedged](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#RunHedged)
+with the `catalog` policy from the [first request](#make-the-first-request).
+The following example allows a second GET if the first is still pending
+after 100 ms. Choose the delay from measured latency for your operation.
+
+```go
+read := func(ctx context.Context) ([]byte, error) {
+    req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+    if err != nil {
+        return nil, err
+    }
+    resp, err := egress.Do(client, req)
+    if err != nil {
+        return nil, err
+    }
+    defer resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        return nil, fmt.Errorf("catalog returned %s", resp.Status)
+    }
+    data, err := io.ReadAll(resp.Body)
+    if err != nil {
+        egress.BodyError(ctx, err)
+    }
+    return data, err
+}
+opt := egress.Options{ReplaySafe: true}
+return egress.RunHedged(ctx, m, "catalog", url, opt, 100*time.Millisecond, read)
+```
+
+Each callback owns its request and result. Keep mutable buffers local.
+Return an error for any response you would reject. A nil error wins even
+for an HTTP error status. Honor cancellation promptly because the function
+waits for both callbacks to exit. Read and close the body inside the callback.
+
+### When a copy can start
+
+- The delay must be positive. It starts after the primary acquires the
+  host and application slots. Both attempts share the operation deadline.
+  `ReplaySafe` must be true and `max_attempts` must be at least two.
+- The timer checks once. If `Do` has returned or the transport is waiting
+  for a free connection, the manager skips the copy. A response that has
+  already returned `429` cannot trigger a hedge while you process its body.
+- The copy needs immediate space under the fixed or [adaptive limit](#adaptive-concurrency)
+  and in `Options.Slots`. It never queues for those slots. It consumes one
+  retry token from each budget. A denied slot costs no tokens.
+- In `system` and `fixed` mode both attempts use the same source. In
+  `failover` the copy requires another eligible source. Both circuits must
+  be closed. Recovery probes always run without a hedge.
+
+### What the caller receives
+
+The first success cancels the outstanding copy or primary. A canceled
+loser leaves the circuit breaker, failure window and AIMD unchanged.
+An error that arrives first leaves the other attempt running. If both
+fail, use `errors.Is` or `errors.As` on the joined errors. The operation
+deadline and parent cancellation take precedence when both attempts fail.
+
+Once a copy starts, the pair ends the operation even if `max_attempts` is
+higher than two. If no copy starts, an early failure can still use the
+[ordinary retry rules](#decide-when-to-replay). `Manager.Run` always stays
+sequential. Existing files and settings need no changes.
+
+Track `m.HedgeStats().Started` and `m.HedgeStats().Won` to compare extra
+requests with winning copies. These per-manager counters survive configuration
+updates and reset on process restart. See the [runnable example](../egress/example_test.go).
+
 ## Configure limits and recovery
 
 Zero selects the default for the request limits and policy timeouts below.

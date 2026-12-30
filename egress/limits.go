@@ -63,6 +63,13 @@ func (s *managerState) release(d *destination) {
 	d.admit()
 }
 
+func (s *managerState) releaseSlots(d *destination, slots chan struct{}) {
+	s.release(d)
+	if slots != nil {
+		<-slots
+	}
+}
+
 type bucket struct {
 	tokens float64
 	last   time.Time
@@ -132,6 +139,11 @@ func (s *managerState) target(host string) *destination {
 func (s *managerState) retryAllowed(d *destination) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.spendRetry(d)
+}
+
+// The caller holds mu. Hedges reserve capacity and spend credit atomically.
+func (s *managerState) spendRetry(d *destination) bool {
 	now := time.Now()
 	s.budget.refill(now, s.rate)
 	d.budget.refill(now, min(s.rate, 10))

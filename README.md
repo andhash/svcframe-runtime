@@ -5,7 +5,7 @@
 SvcFrame Runtime adds liveness and readiness probes, bearer-token access rules
 and graceful shutdown to a Go `net/http` service. Its optional `egress` package
 runs outbound requests with a shared deadline, bounded retries, optional
-adaptive concurrency and failover between **local source IPs**.
+hedging, adaptive concurrency and failover between **local source IPs**.
 
 Both packages use only the Go standard library. You can use either one on its
 own. No management agent is required. [Prometheus and OpenTelemetry](docs/telemetry.md)
@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.3.0
+go get github.com/andhash/svcframe-runtime@v0.4.0
 ```
 
 | Import path | Go package | Use for |
@@ -97,11 +97,23 @@ A policy can opt into a [sliding failure window](docs/egress.md#sliding-failure-
 to detect intermittent outages. For example, count up to 100 attempts
 in the last 30 seconds and open at 50% failures after at least 20 samples.
 
-In v0.3.0, add `"aimd": {"enabled": true}` to the egress configuration
+Add `"aimd": {"enabled": true}` to the egress configuration
 to enable [adaptive concurrency](docs/egress.md#adaptive-concurrency).
 By default a `429` halves the limit for that host and port. Every ten
 successful attempts restore one slot up to `max_parallel_per_host`.
 Existing configurations keep fixed limits and Go struct literals work unchanged.
+
+## Hedge a slow read
+
+In v0.4.0, [`egress.RunHedged`](docs/egress.md#hedge-a-slow-read) can
+start one delayed copy of a request and return the first successful result.
+Use it only for operations safe to run concurrently. Set `ReplaySafe: true`
+and allow at least two attempts in the policy. `Manager.Run` remains
+sequential. Try the [loopback example](egress/example_test.go).
+
+```sh
+go test -v -count=1 -run '^ExampleRunHedged$' ./egress
+```
 
 ## Metrics and tracing
 
@@ -176,7 +188,8 @@ go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=30s ./egress
 ```
 
 Benchmarks measure readiness and protected requests, serial and parallel
-egress calls with fixed and adaptive limits, and OpenTelemetry collection
+egress calls with fixed and adaptive limits, a fast primary with hedging
+enabled, and OpenTelemetry collection
 with 1 and 512 destinations.
 CI logs timings and allocations without imposing a timing threshold.
 Use a temporary workspace to benchmark both modules from this checkout.

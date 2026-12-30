@@ -5,6 +5,7 @@ package egress
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // Measure policy selection and accounting for one host without network I/O.
@@ -17,6 +18,19 @@ func BenchmarkManagerRunAIMD(b *testing.B) {
 	m := fixture(b)
 	setAIMD(b, m, AIMDConfig{Enabled: true, TargetLatencyMS: 500})
 	benchmarkRun(b, m)
+}
+
+// Measure the cost of opting into hedging when the primary returns quickly.
+func BenchmarkRunHedgedFastPrimary(b *testing.B) {
+	m := hedgeManager(b)
+	opt := Options{ReplaySafe: true}
+	fn := func(context.Context) (int, error) { return 1, nil }
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := RunHedged(b.Context(), m, "peer", example, opt, time.Second, fn); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func benchmarkRun(b *testing.B, m *Manager) {

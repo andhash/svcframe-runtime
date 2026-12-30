@@ -8,6 +8,8 @@
 // For each operation, call [Manager.Run] with a policy name. Rebuild the
 // request with the callback context, call [Do] and close the response body
 // before returning. Replays require an explicit opt-in via [Options].
+// For operations safe to duplicate concurrently, [RunHedged] can start
+// one delayed copy and return the first successful result.
 //
 // [Manager.View] exposes a snapshot of settings and diagnostics. A service
 // can optionally expose this state over a Unix socket with [Manager.Listen].

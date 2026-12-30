@@ -11,9 +11,62 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/andhash/svcframe-runtime/egress"
 )
+
+// A read-only GET can start a second request if the first is slow.
+// The test server stalls the first request until the winner cancels it.
+func ExampleRunHedged() {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, "in stock")
+	}))
+	defer srv.Close()
+
+	m, err := egress.Open("", nil)
+	if err != nil {
+		panic(err)
+	}
+	rev, c := m.Configuration()
+	c.Enabled = true
+	c.Policies["catalog"] = egress.Policy{Mode: "system", Attempts: 2}
+	if err := m.ApplyConfiguration(rev, c); err != nil {
+		panic(err)
+	}
+
+	read := func(ctx context.Context) (string, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := egress.Do(srv.Client(), req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("catalog returned %s", resp.Status)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			egress.BodyError(ctx, err)
+		}
+		return string(body), err
+	}
+	opt := egress.Options{ReplaySafe: true}
+	value, err := egress.RunHedged(context.Background(), m, "catalog", srv.URL, opt, 100*time.Millisecond, read)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(value, m.HedgeStats().Started)
+	// Output: in stock 1
+}
 
 // Halve the destination limit on HTTP 429 and add one slot after two
 // successful attempts. The response status reaches AIMD even when the

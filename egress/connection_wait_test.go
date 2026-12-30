@@ -20,10 +20,12 @@ func TestConnectionWaitDoesNotOpenCircuit(t *testing.T) {
 		deadline      int
 		clientTimeout time.Duration
 		failover      bool
+		hedged        bool
 	}{
-		{"policy", 150, 0, false},
-		{"failover", 300, 0, true},
-		{"client timeout", 3000, 150 * time.Millisecond, false},
+		{"policy", 150, 0, false, false},
+		{"failover", 300, 0, true, false},
+		{"client timeout", 3000, 150 * time.Millisecond, false, false},
+		{"hedge", 3000, 150 * time.Millisecond, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var received atomic.Int32
@@ -68,7 +70,7 @@ func TestConnectionWaitDoesNotOpenCircuit(t *testing.T) {
 				// manager still has spare slots, so both waits are in net/http.
 				defer resp.Body.Close()
 				for range 2 {
-					err = m.Run(t.Context(), "queued", srv.URL, Options{ReplaySafe: tc.failover}, func(attemptCtx context.Context) error {
+					request := func(attemptCtx context.Context) error {
 						if attemptCtx.Value(attemptKey{}).(*attempt).addr != "127.0.0.1" {
 							return errors.New("unexpected failover during a local wait")
 						}
@@ -78,7 +80,15 @@ func TestConnectionWaitDoesNotOpenCircuit(t *testing.T) {
 							res.Body.Close()
 						}
 						return err
-					})
+					}
+					opt := Options{ReplaySafe: tc.failover}
+					if tc.hedged {
+						_, err = RunHedged(t.Context(), m, "queued", srv.URL, opt, 50*time.Millisecond, func(ctx context.Context) (int, error) {
+							return 0, request(ctx)
+						})
+					} else {
+						err = m.Run(t.Context(), "queued", srv.URL, opt, request)
+					}
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Errorf("queued request: %v", err)
 					}

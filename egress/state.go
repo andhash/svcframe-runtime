@@ -79,6 +79,7 @@ type managerState struct {
 	rate       int
 	budget     bucket
 	suppressed uint64
+	hedges     HedgeStats
 	events     []Event
 }
 
@@ -186,20 +187,26 @@ func (g *generation) pick(d *destination, host, policy string, skip map[string]b
 			continue
 		}
 		r := g.routes[addr][host]
-		if r == nil {
-			r = &routeState{Route: Route{Host: host, Address: addr, State: "closed"}}
-			g.routes[addr][host] = r
-		}
-		if r.State != "closed" {
+		if r != nil && r.State != "closed" {
 			if r.probing || now.Before(r.Until) {
 				continue
 			}
 			r.State = "half_open"
 			r.probing = true
 		}
-		return lease{route: r, epoch: r.epoch, probe: r.probing, dest: d, limitEpoch: d.epoch}
+		return g.reserve(d, host, addr)
 	}
 	return lease{}
+}
+
+// reserve records a selected route under the manager lock.
+func (g *generation) reserve(d *destination, host, addr string) lease {
+	r := g.routes[addr][host]
+	if r == nil {
+		r = &routeState{Route: Route{Host: host, Address: addr, State: "closed"}}
+		g.routes[addr][host] = r
+	}
+	return lease{route: r, epoch: r.epoch, probe: r.probing, dest: d, limitEpoch: d.epoch}
 }
 
 func (g *generation) finish(l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {

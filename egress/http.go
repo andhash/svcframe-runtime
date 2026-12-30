@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-// Options controls one [Manager.Run] operation. The zero value allows
+// Options controls one [Manager.Run] or [RunHedged] operation. The zero value allows
 // one attempt with only the manager's concurrency limit.
 type Options struct {
 	// ReplaySafe permits retries when repeating the operation is safe even
@@ -43,6 +43,8 @@ type attempt struct {
 	result     outcome
 	used       bool
 	written    atomic.Bool
+	waiting    atomic.Bool // transport queue, before a dial or a connection
+	completed  atomic.Bool // HTTP exchange or callback has returned
 	headers    bool
 }
 type poolKey struct {
@@ -165,22 +167,22 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	// GetConn also fires when MaxConnsPerHost queues the request. Distinguish
 	// that wait from a new dial or an acquired connection. Trace hooks may
 	// run concurrently and the transport can start another exchange.
-	var waiting atomic.Bool
 	trace := &httptrace.ClientTrace{
 		GetConn: func(string) {
 			a.written.Store(false)
-			waiting.Store(true)
+			a.waiting.Store(true)
 		},
-		DNSStart:     func(httptrace.DNSStartInfo) { waiting.Store(false) },
-		ConnectStart: func(string, string) { waiting.Store(false) },
-		GotConn:      func(httptrace.GotConnInfo) { waiting.Store(false) },
+		DNSStart:     func(httptrace.DNSStartInfo) { a.waiting.Store(false) },
+		ConnectStart: func(string, string) { a.waiting.Store(false) },
+		GotConn:      func(httptrace.GotConnInfo) { a.waiting.Store(false) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) { a.written.Store(info.Err == nil) },
 	}
 	resp, err := c.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	a.completed.Store(true)
 	if err != nil {
 		a.result = classify(err)
 		if a.result.reason == "response_timeout" {
-			if waiting.Load() {
+			if a.waiting.Load() {
 				// Return the timeout to the caller without recording a route
 				// attempt or spending retry budget on a different source.
 				a.result = outcome{reason: "canceled"}
@@ -268,27 +270,38 @@ func acquire(ctx context.Context, slots chan struct{}) error {
 // Returning nil ends the operation even for an HTTP error status. A retry
 // requires a non-nil error, a retryable outcome, ReplaySafe and available
 // budget. Report read failures with [BodyError] and transient application
-// failures with [Retry]. Let Run own the retry loop.
+// failures with [Retry]. Let Run own the retry loop. Run always invokes
+// fn sequentially. Use [RunHedged] to opt into concurrent attempts.
 func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, fn func(context.Context) error) error {
+	_, err := run(parent, m, name, rawURL, opt, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, fn(ctx)
+	}, nil)
+	return err
+}
+
+// Only RunHedged supplies a custom first attempt. Keep the ordinary
+// callback out of goroutines so its captures can stay on the stack.
+func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Options, fn func(context.Context) (T, error), first func(context.Context, *attempt, lease) attemptResult[T]) (T, error) {
+	var zero T
 	if m == nil {
-		return ErrPolicy
+		return zero, ErrPolicy
 	}
 	g := m.current.Load()
 	p, ok := g.cfg.Policies[name]
 	if !ok || !g.cfg.Enabled {
-		return ErrPolicy
+		return zero, ErrPolicy
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return errors.New("invalid egress endpoint")
+		return zero, errors.New("invalid egress endpoint")
 	}
 	host, err := endpoint(u)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	d := g.target(host)
 	if d == nil {
-		return ErrBusy
+		return zero, ErrBusy
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(p.Deadline)*time.Millisecond)
 	defer cancel()
@@ -296,78 +309,45 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 	var last error
 	for n := 0; n < p.Attempts; n++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return zero, err
 		}
 		if n > 0 && !g.retryAllowed(d) {
-			return last
+			return zero, last
 		}
 		if err := g.acquire(ctx, d); err != nil {
-			return err
+			return zero, err
 		}
 		if err := acquire(ctx, opt.Slots); err != nil {
 			g.release(d)
-			return err
+			return zero, err
 		}
 		lease := g.pick(d, host, name, skip)
-		var result outcome
-		func() {
-			defer func() {
-				g.release(d)
-				if opt.Slots != nil {
-					<-opt.Slots
-				}
-			}()
-			if lease.route == nil {
-				return
-			}
-			start := time.Now()
-			a := &attempt{g: g, p: p, host: host, addr: lease.route.Address}
-			// A panic must also release the half-open probe and concurrency slots.
-			result = outcome{reason: "canceled"}
-			defer func() { g.finish(lease, name, p.Breaker, start, n > 0, result) }()
-			// Reserve time for a backup if the peer accepts TCP but never
-			// sends headers. Caller cancellation never counts against a route.
-			attemptCtx := ctx
-			if p.Mode == "failover" && opt.ReplaySafe {
-				remaining := min(p.Attempts-n, len(p.Addresses)-len(skip))
-				if remaining > 1 {
-					deadline, _ := ctx.Deadline()
-					var stop context.CancelFunc
-					attemptCtx, stop = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
-					defer stop()
-				}
-			}
-			last = fn(context.WithValue(attemptCtx, attemptKey{}, a))
-			result = a.result
-			if err := ctx.Err(); err != nil {
-				last = err
-				// The whole operation is over. Keep a real header timeout for
-				// the breaker, but never schedule a retry on an expired budget.
-				if parent.Err() == nil && a.written.Load() && !a.headers && result.reason == "response_timeout" {
-					result.retry = false
-				} else {
-					result = outcome{reason: "canceled"}
-				}
-			} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.written.Load() && (result.reason == "" || result.reason == "response_timeout") {
-				last = context.DeadlineExceeded
-				result = outcome{reason: "response_timeout", link: true, retry: true}
-			} else if last != nil && result.reason == "" {
-				result.reason = "application"
-			}
-		}()
 		if lease.route == nil {
+			g.releaseSlots(d, opt.Slots)
 			if last != nil {
-				return last
+				return zero, last
 			}
-			return ErrOpen
+			return zero, ErrOpen
 		}
-		if last == nil || !opt.ReplaySafe || !result.retry || n+1 >= p.Attempts {
-			return last
+		a := &attempt{g: g, p: p, host: host, addr: lease.route.Address}
+		var r attemptResult[T]
+		if first != nil && n == 0 {
+			r = first(ctx, a, lease)
+		} else {
+			r = serialAttempt(parent, ctx, name, opt, a, lease, n, len(skip), fn)
+		}
+		last = r.err
+		result := r.outcome
+		if last == nil {
+			return r.value, nil
+		}
+		if !opt.ReplaySafe || !result.retry || n+1 >= p.Attempts {
+			return zero, last
 		}
 		if result.link && p.Mode == "failover" {
 			skip[lease.route.Address] = true
 			if len(skip) >= len(p.Addresses) {
-				return last
+				return zero, last
 			}
 			continue
 		}
@@ -380,14 +360,67 @@ func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, 
 			}
 		}
 		delay := max(result.delay, time.Duration(50+rand.IntN(101))*time.Millisecond<<n)
-		if end, _ := ctx.Deadline(); time.Until(end) <= delay {
-			return last
+		if !fits(ctx, delay) {
+			return zero, last
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return zero, ctx.Err()
 		case <-time.After(delay):
 		}
 	}
-	return last
+	return zero, last
+}
+
+// The policy always supplies an operation deadline.
+func fits(ctx context.Context, delay time.Duration) bool {
+	end, _ := ctx.Deadline()
+	return time.Until(end) > delay
+}
+
+type attemptResult[T any] struct {
+	value   T
+	err     error
+	outcome outcome
+}
+
+func serialAttempt[T any](parent, ctx context.Context, name string, opt Options, a *attempt, l lease, n, skipped int, fn func(context.Context) (T, error)) (r attemptResult[T]) {
+	defer a.g.releaseSlots(l.dest, opt.Slots)
+	start := time.Now()
+	// A panic must also release the half-open probe and concurrency slots.
+	r.outcome = outcome{reason: "canceled"}
+	defer func() { a.g.finish(l, name, a.p.Breaker, start, n > 0, r.outcome) }()
+	// Reserve time for a backup if the peer accepts TCP but never sends headers.
+	attemptCtx := ctx
+	if a.p.Mode == "failover" && opt.ReplaySafe {
+		remaining := min(a.p.Attempts-n, len(a.p.Addresses)-skipped)
+		if remaining > 1 {
+			deadline, _ := ctx.Deadline()
+			var stop context.CancelFunc
+			attemptCtx, stop = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
+			defer stop()
+		}
+	}
+	return invoke(parent, ctx, attemptCtx, a, fn)
+}
+
+func invoke[T any](parent, ctx, attemptCtx context.Context, a *attempt, fn func(context.Context) (T, error)) attemptResult[T] {
+	value, last := fn(context.WithValue(attemptCtx, attemptKey{}, a))
+	result := a.result
+	if err := ctx.Err(); err != nil {
+		last = err
+		// The whole operation is over. Keep a real header timeout for
+		// the breaker, but never schedule a retry on an expired budget.
+		if parent.Err() == nil && a.written.Load() && !a.headers && result.reason == "response_timeout" {
+			result.retry = false
+		} else {
+			result = outcome{reason: "canceled"}
+		}
+	} else if errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && !a.headers && a.written.Load() && (result.reason == "" || result.reason == "response_timeout") {
+		last = context.DeadlineExceeded
+		result = outcome{reason: "response_timeout", link: true, retry: true}
+	} else if last != nil && result.reason == "" {
+		result.reason = "application"
+	}
+	return attemptResult[T]{value, last, result}
 }
