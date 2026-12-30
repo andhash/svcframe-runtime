@@ -5,7 +5,8 @@
 SvcFrame Runtime adds liveness and readiness probes, bearer-token access rules
 and graceful shutdown to a Go `net/http` service. Its optional `egress` package
 runs outbound requests with a shared deadline, bounded retries, optional
-hedging, adaptive concurrency and failover between **local source IPs**.
+hedging, adaptive concurrency, bounded queues and failover between
+**local source IPs**.
 
 Both packages use only the Go standard library. You can use either one on its
 own. No management agent is required. [Prometheus and OpenTelemetry](docs/telemetry.md)
@@ -16,7 +17,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.4.2
+go get github.com/andhash/svcframe-runtime@v0.5.0
 ```
 
 | Import path | Go package | Use for |
@@ -118,9 +119,32 @@ go test -v -count=1 -run '^ExampleRunHedged$' ./egress
 [Relative budgets](docs/egress.md#relative-budgets) can give
 retries and hedges separate shares of primary traffic. For example, a 5%
 hedge budget earns one copy per 20 primary attempts. Existing configurations
-keep the shared per-minute budget. In v0.4.2, if the retry budget is
+keep the shared per-minute budget. If the retry budget is
 exhausted, `Run` returns the last error without waiting for backoff or
 `Retry-After`.
+
+## Limit waiting and shed excess load
+
+In v0.5.0, [admission settings](docs/egress.md#bounded-queues-and-load-shedding)
+let you cap the FIFO for each destination and across the manager. For example,
+allow up to 16 waiters per host, 100 in total and 75 ms to acquire slots.
+Reclaim destinations after five idle minutes.
+
+```go
+rev, _ := m.Admission()
+a := egress.AdmissionConfig{
+    MaxQueuedPerHost: 16, MaxQueued: 100,
+    MaxQueueWaitMS: 75, IdleTTLSeconds: 300,
+}
+if err := m.ApplyAdmission(rev, a); err != nil {
+    return err
+}
+```
+
+Handle `errors.Is(err, egress.ErrOverloaded)` locally. To reject work
+immediately when busy, use [ShedWhenBusy](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#example-Manager.ApplyAdmission)
+with zero queue limits. Existing configurations keep deadline-only
+waiting and retain idle destinations.
 
 ## Metrics and tracing
 

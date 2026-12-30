@@ -44,10 +44,12 @@ func TestLocalControlContract(t *testing.T) {
 	defer client.CloseIdleConnections()
 	type config struct {
 		egress.Configuration
-		Budgets egress.RelativeBudgets `json:"relative_budgets"`
+		Budgets   egress.RelativeBudgets `json:"relative_budgets"`
+		Admission egress.AdmissionConfig `json:"admission"`
 	}
 	var settings config
 	var limits []egress.AdaptiveLimit
+	var admissionStats *egress.AdmissionStats
 	call := func(method, body string, status int) string {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, "http://local/egress", strings.NewReader(body))
@@ -64,6 +66,7 @@ func TestLocalControlContract(t *testing.T) {
 			Error    string                 `json:"error"`
 			Config   config                 `json:"config"`
 			Limits   []egress.AdaptiveLimit `json:"adaptive_limits"`
+			Stats    *egress.AdmissionStats `json:"admission_stats"`
 		}
 		if err = json.NewDecoder(resp.Body).Decode(&data); err != nil {
 			t.Fatal(err)
@@ -73,6 +76,7 @@ func TestLocalControlContract(t *testing.T) {
 		}
 		settings = data.Config
 		limits = data.Limits
+		admissionStats = data.Stats
 		return data.Revision
 	}
 	old := call("GET", "", 200)
@@ -171,7 +175,34 @@ func TestLocalControlContract(t *testing.T) {
 	if rev != before || settings.AIMD.Enabled || limits != nil {
 		t.Fatal("failed to restore v0.2.0", settings, limits)
 	}
-	if put(`,"failure_windows":{}`, 200) == rev || len(settings.FailureWindows) != 0 {
+	before = rev
+	rev = put(`,"failure_windows":{}`, 200)
+	if rev == before || len(settings.FailureWindows) != 0 || admissionStats != nil {
 		t.Fatal("explicit empty map did not clear the window")
+	}
+	before = rev
+	put(`,"admission":{"max_queued":-1}`, 400)
+	put(`,"admission":{"unknown":true}`, 400)
+	rev = put(`,"admission":{"max_queued":10,"max_queued_per_host":2,"max_queue_wait_ms":40,"idle_ttl_seconds":60}`, 200)
+	want := egress.AdmissionConfig{MaxQueued: 10, MaxQueuedPerHost: 2, MaxQueueWaitMS: 40, IdleTTLSeconds: 60}
+	if rev == before || call("GET", "", 200) != rev || settings.Admission != want || admissionStats == nil || admissionStats.Destinations != 1 {
+		t.Fatal("admission GET", settings, admissionStats)
+	}
+	if put("", 200) != rev || settings.Admission != want {
+		t.Fatal("legacy update dropped admission")
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, a := saved.Admission(); r != rev || a != want || saved.AdmissionStats() != (egress.AdmissionStats{}) {
+		t.Fatal("restart", r, a)
+	}
+	rev = put(`,"admission":{"shed_when_busy":true}`, 200)
+	if settings.Admission != (egress.AdmissionConfig{ShedWhenBusy: true}) {
+		t.Fatal("admission replacement", settings)
+	}
+	if put(`,"admission":{}`, 200) != before || admissionStats != nil {
+		t.Fatal("admission reset changed legacy contract")
 	}
 }

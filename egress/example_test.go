@@ -16,6 +16,32 @@ import (
 	"github.com/andhash/svcframe-runtime/egress"
 )
 
+// Reject excess work immediately when all application slots are occupied.
+func ExampleManager_ApplyAdmission() {
+	m, err := egress.Open("", nil)
+	if err != nil {
+		panic(err)
+	}
+	v := m.View()
+	v.Config.Enabled = true
+	v.Config.Policies["catalog"] = egress.Policy{Mode: "system"}
+	if err := m.Apply(v.Revision, v.Config); err != nil {
+		panic(err)
+	}
+	rev, a := m.Admission()
+	a.ShedWhenBusy = true
+	a.IdleTTLSeconds = 300
+	if err := m.ApplyAdmission(rev, a); err != nil {
+		panic(err)
+	}
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{} // another operation owns the only slot
+	err = m.Run(context.Background(), "catalog", "https://catalog.example",
+		egress.Options{Slots: slots}, func(context.Context) error { return nil })
+	fmt.Println(errors.Is(err, egress.ErrOverloaded), m.AdmissionStats().Rejected)
+	// Output: true 1
+}
+
 // Allow one sequential retry per two original attempts, with at most
 // one retry in reserve. The first operation earns half a retry. The
 // second earns the rest and can retry its temporary error.

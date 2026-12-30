@@ -352,6 +352,86 @@ Limits and route health are shared across live configuration updates.
 See [what survives a live update](control.md#what-survives-a-live-update)
 for details on queued attempts, rate changes and address replacement.
 
+## Bounded queues and load shedding
+
+The host FIFO holds attempts waiting for a concurrency slot. By default
+there is no queue size cap or extra timer. Set the optional `admission`
+object in the settings file or use [Manager.ApplyAdmission](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.ApplyAdmission).
+
+```json
+{
+  "enabled": true,
+  "policies": {"catalog": {"mode": "system", "max_attempts": 2}},
+  "max_parallel_per_host": 4,
+  "admission": {
+    "max_queued_per_host": 12,
+    "max_queued": 100,
+    "max_queue_wait_ms": 75,
+    "idle_ttl_seconds": 300
+  }
+}
+```
+
+If 100 calls arrive at one idle destination before any finish, four
+acquire slots, twelve queue and the other 84 receive `ErrQueueFull`.
+The host and port share one FIFO across all policies and source addresses.
+The global cap applies to the sum of those queues.
+
+| Field | Allowed values | Effect |
+| --- | --- | --- |
+| `max_queued_per_host` | 0–1000000 | Maximum FIFO depth per destination |
+| `max_queued` | 0–1000000 | Maximum total FIFO depth |
+| `max_queue_wait_ms` | 0–120000 | Combined slot wait per attempt |
+| `shed_when_busy` | Boolean | Reject immediately if either slot is unavailable |
+| `idle_ttl_seconds` | 0–604800 | Reclaim idle destinations after this many seconds |
+
+Zero disables each numeric setting independently. Use `"shed_when_busy": true`
+with all three queue limits at zero. It can be combined with idle expiry.
+Queue depth excludes running attempts and attempts that already hold a host
+slot while waiting for `Options.Slots`. The wait timer covers both stages.
+It finishes before the callback and excludes retry backoff and the HTTP
+transport's connection queue. An earlier caller or policy deadline wins.
+
+Use `errors.Is(err, egress.ErrOverloaded)` to handle both local rejection
+errors. `ErrQueueFull` indicates a full queue or immediate shedding.
+`ErrQueueTimeout` means the configured wait elapsed. Avoid immediately
+retrying these errors. A shed attempt runs no callback and leaves the
+breaker, AIMD feedback and retry balances unchanged. On a shed sequential
+retry, `errors.Is` also matches the previous attempt's error. A speculative
+hedge still requires immediate capacity and never joins the FIFO.
+
+`m.AdmissionStats()` reports live `Destinations` and `Waiting`. The cumulative
+`Rejected`, `TimedOut` and `Evicted` counters survive configuration changes
+and reset on restart. Caller cancellation and operation deadlines do not
+count as shedding. New queue settings apply to new admission decisions.
+Existing waiters keep their positions and original wait deadlines.
+
+## Idle destination expiry
+
+The manager tracks up to 512 host and port pairs. With `idle_ttl_seconds`
+enabled, the clock starts when the last operation exits. Requests in a
+queue, waiting for an application slot, sleeping between retries or running
+a hedge keep their destination alive across configuration updates.
+Enabling expiry starts the idle clock for already inactive destinations.
+Changing a positive TTL keeps elapsed idle time.
+
+New operations reclaim expired entries before checking the 512 limit.
+`View`, `AdaptiveLimits`, `AdmissionStats` and control reads also trigger
+cleanup. There is no background timer. An active breaker cooldown delays
+eviction until its end. If no entry can be reclaimed, a new destination
+still returns `ErrBusy`.
+
+Eviction drops that destination's routes, active selections, failure windows,
+learned concurrency and local budgets. A returning host starts with fresh
+state, including a full per-minute bucket and empty relative credit.
+Global budgets, counters and recent events survive. Choose a TTL long
+enough to retain the history your service needs. Idle HTTP connections
+follow the transport's own settings.
+
+To restore the legacy behavior, apply `egress.AdmissionConfig{}` or send
+`"admission": {}` in a [full control update](control.md#wire-contract).
+Clear the field before rolling a saved file back to v0.4.x.
+
 ## Adaptive concurrency
 
 The default is a fixed `max_parallel_per_host`. Enable additive increase

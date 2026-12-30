@@ -2,7 +2,8 @@
 
 // Package egress manages source address selection, deadlines, retries and
 // circuit breakers for outbound HTTP requests. [AIMDConfig] optionally
-// adjusts concurrency per destination.
+// adjusts concurrency per destination. [AdmissionConfig] can limit
+// waiting, shed excess load and expire idle destinations.
 //
 // Use [Open] to create a manager and [Manager.Apply] to install policies.
 // For each operation, call [Manager.Run] with a policy name. Rebuild the
@@ -91,8 +92,8 @@ type Settings struct {
 }
 
 // Configuration extends [Settings] with optional adaptive concurrency.
-// Zero AIMD keeps fixed limits. Use [Manager.RelativeBudgets] to inspect
-// the optional relative_budgets field separately.
+// Zero AIMD keeps fixed limits. [Manager.RelativeBudgets] and
+// [Manager.Admission] expose additional optional settings.
 type Configuration struct {
 	Settings
 	AIMD AIMDConfig `json:"aimd,omitzero"`
@@ -102,6 +103,7 @@ type Configuration struct {
 type configFile struct {
 	Configuration
 	RelativeBudgets RelativeBudgets `json:"relative_budgets,omitzero"`
+	Admission       AdmissionConfig `json:"admission,omitzero"`
 }
 
 func (s *configFile) validate(local []string) error {
@@ -119,7 +121,10 @@ func (s *configFile) validate(local []string) error {
 	if err := s.AIMD.validate(s.Parallel); err != nil {
 		return err
 	}
-	return s.RelativeBudgets.validate()
+	if err := s.RelativeBudgets.validate(); err != nil {
+		return err
+	}
+	return s.Admission.validate()
 }
 
 // LocalIPs enumerates assignable unicast addresses in this service's namespace.
@@ -240,7 +245,8 @@ var ErrInUse = errors.New("policy still in use")
 var ErrPolicy = errors.New("network policy unavailable")
 
 // Open loads JSON [Configuration] with optional relative_budgets
-// ([RelativeBudgets]) from path. [Settings] and [Config] files also work.
+// ([RelativeBudgets]) and admission ([AdmissionConfig]) from path.
+// [Settings] and [Config] files also work.
 // A missing file starts with an empty, disabled configuration. An empty
 // path keeps settings in memory.
 // If supplied, used returns policy names referenced by the application.
@@ -314,7 +320,7 @@ func (m *Manager) Settings() (revision string, settings Settings) {
 }
 
 // Configuration returns the revision, base settings, windows and AIMD.
-// [Manager.ApplyConfiguration] preserves optional relative budgets.
+// [Manager.ApplyConfiguration] preserves relative budgets and admission settings.
 func (m *Manager) Configuration() (revision string, config Configuration) {
 	g := m.current.Load()
 	c := g.cfg.Configuration
@@ -330,7 +336,7 @@ func (m *Manager) Configuration() (revision string, config Configuration) {
 func (m *Manager) GuardBindings(lock sync.Locker) { m.bindings = lock }
 
 // Apply replaces the base configuration if rev matches the current revision.
-// It retains relative budgets, AIMD and windows for surviving policies.
+// It retains admission settings, relative budgets, AIMD and surviving windows.
 // It validates enabled addresses against [LocalIPs] and checks for policies
 // in use. A file-backed manager saves changes before publishing them.
 // Routes retain their health and counters while the source IP remains in use.
@@ -351,14 +357,14 @@ func (c *configFile) replaceConfig(input Config) {
 }
 
 // ApplySettings replaces the base configuration and failure windows while
-// preserving AIMD and relative budgets, with the same checks as [Manager.Apply].
+// preserving AIMD, relative budgets and admission settings.
 // Remove a policy's window entry to restore consecutive-failure detection.
 func (m *Manager) ApplySettings(rev string, input Settings) error {
 	return m.apply(rev, func(c *configFile) { c.Settings = input })
 }
 
 // ApplyConfiguration replaces the base settings, windows and AIMD atomically
-// while preserving relative budgets. Set AIMD to zero to restore fixed limits.
+// while preserving relative budgets and admission settings.
 func (m *Manager) ApplyConfiguration(rev string, input Configuration) error {
 	return m.apply(rev, func(c *configFile) { c.Configuration = input })
 }
@@ -425,6 +431,7 @@ func (m *Manager) apply(rev string, edit func(*configFile)) error {
 		}
 	}
 	m.state.mu.Lock()
+	old.expireIdle()
 	next := m.state.newGeneration(c, old)
 	m.state.setLimits(c)
 	next.record(Event{At: time.Now().UTC(), Reason: "configuration_changed"})

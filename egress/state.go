@@ -72,17 +72,20 @@ type routeState struct {
 // Limits belong to the manager, including attempts queued or running under
 // older configurations. mu also protects the mutable maps shared by revisions.
 type managerState struct {
-	mu         sync.Mutex
-	hosts      map[string]*destination
-	parallel   int
-	aimd       AIMDConfig
-	rate       int
-	budget     bucket
-	relative   RelativeBudgets
-	credit     relativeCredit
-	suppressed uint64
-	hedges     HedgeStats
-	events     []Event
+	mu             sync.Mutex
+	hosts          map[string]*destination
+	admission      AdmissionConfig
+	admissionStats AdmissionStats
+	nextExpiry     time.Time
+	parallel       int
+	aimd           AIMDConfig
+	rate           int
+	budget         bucket
+	relative       RelativeBudgets
+	credit         relativeCredit
+	suppressed     uint64
+	hedges         HedgeStats
+	events         []Event
 }
 
 func (s *managerState) record(e Event) {
@@ -327,10 +330,15 @@ func (m *Manager) view(extra *controlView) View {
 	// Sample the revision and live data under the same lock as publication.
 	m.state.mu.Lock()
 	g := m.current.Load()
+	g.expireIdle()
 	v.Revision = g.rev
 	if extra != nil {
 		extra.Config = g.cfg
 		extra.AdaptiveLimits = g.adaptiveLimits()
+		if g.admission != (AdmissionConfig{}) {
+			stats := g.stats()
+			extra.AdmissionStats = &stats
+		}
 	}
 	v.Suppressed = g.suppressed
 	v.Events = append(v.Events, g.events...)

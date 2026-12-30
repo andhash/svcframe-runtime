@@ -26,6 +26,12 @@ func BenchmarkManagerRunRelativeBudgets(b *testing.B) {
 	benchmarkRun(b, m)
 }
 
+func BenchmarkManagerRunAdmission(b *testing.B) {
+	m := fixture(b)
+	setAdmission(b, m, AdmissionConfig{MaxQueued: 1024, MaxQueuedPerHost: 512, IdleTTLSeconds: 300})
+	benchmarkRun(b, m)
+}
+
 // Measure the cost of opting into hedging when the primary returns quickly.
 func BenchmarkRunHedgedFastPrimary(b *testing.B) {
 	m := hedgeManager(b)

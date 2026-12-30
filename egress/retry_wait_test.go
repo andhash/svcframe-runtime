@@ -101,6 +101,8 @@ func TestRetryWaitRechecksBudget(t *testing.T) {
 		d := g.target("example.test:443")
 		// Another operation can still spend the token during backoff.
 		time.AfterFunc(10*time.Millisecond, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
 			if g.prepareRetry(d) != prepaidRetry {
 				t.Error("retry reserved the token before waiting")
 			}

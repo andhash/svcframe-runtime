@@ -11,6 +11,9 @@ import (
 // The manager's mutex protects each destination. A queued attempt owns
 // a slot as soon as its ready channel is closed, even before it resumes.
 type destination struct {
+	host      string
+	users     int // entire operations, including retry delays and concurrent copies
+	idleSince time.Time
 	limit     int
 	successes int
 	epoch     uint64
@@ -20,39 +23,116 @@ type destination struct {
 	credit    relativeCredit
 }
 
-func (d *destination) admit() {
+func (s *managerState) admit(d *destination) {
 	for d.inFlight < d.limit && d.waiters.Len() > 0 {
 		ready := d.waiters.Remove(d.waiters.Front()).(chan struct{})
+		s.admissionStats.Waiting--
 		d.inFlight++
 		close(ready)
 	}
 }
 
-func (s *managerState) acquire(ctx context.Context, d *destination) error {
+// Count FIFO reservations under the same lock as grants. Once granted, a
+// waiter owns a host slot even while it waits on the application's slots.
+func (s *managerState) acquire(ctx context.Context, d *destination, slots chan struct{}, retry bool) (admission, error) {
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return primary, err
+	}
+	// Decide when to charge the retry under the same settings that
+	// govern queue admission, even during a live configuration change.
+	kind := primary
+	if retry {
+		kind = s.prepareRetry(d)
+		if kind == deniedRetry {
+			s.mu.Unlock()
+			return kind, nil
+		}
+	}
+	a := s.admission
+	var waiter *list.Element
 	if d.inFlight < d.limit {
 		d.inFlight++
-		s.mu.Unlock()
-		return nil
+	} else {
+		if a.ShedWhenBusy || (a.MaxQueuedPerHost > 0 && d.waiters.Len() >= a.MaxQueuedPerHost) ||
+			(a.MaxQueued > 0 && s.admissionStats.Waiting >= a.MaxQueued) {
+			s.admissionStats.Rejected++
+			s.mu.Unlock()
+			return kind, ErrQueueFull
+		}
+		waiter = d.waiters.PushBack(make(chan struct{}))
+		s.admissionStats.Waiting++
 	}
-	ready := make(chan struct{})
-	waiter := d.waiters.PushBack(ready)
 	s.mu.Unlock()
+	return kind, s.waitForSlots(ctx, d, slots, a, waiter)
+}
 
-	select {
-	case <-ready:
-		return nil
-	case <-ctx.Done():
-		s.mu.Lock()
-		defer s.mu.Unlock()
+func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots chan struct{}, a AdmissionConfig, waiter *list.Element) error {
+	wait := ctx
+	if a.MaxQueueWaitMS > 0 && (waiter != nil || slots != nil) {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(ctx, time.Duration(a.MaxQueueWaitMS)*time.Millisecond)
+		defer cancel()
+	}
+	if waiter != nil {
+		ready := waiter.Value.(chan struct{})
 		select {
 		case <-ready:
-			// Cancellation raced with a grant. Pass the slot on.
-			d.inFlight--
-			d.admit()
-		default:
-			d.waiters.Remove(waiter)
+		case <-wait.Done():
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			select {
+			case <-ready:
+				// Cancellation raced with a grant. Pass the slot on.
+				d.inFlight--
+				s.admit(d)
+			default:
+				d.waiters.Remove(waiter)
+				s.admissionStats.Waiting--
+			}
+			return s.waitError(ctx)
 		}
+	}
+	if err := takeSlot(wait, slots, a.ShedWhenBusy); err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		d.inFlight--
+		s.admit(d)
+		if err == ErrQueueFull {
+			s.admissionStats.Rejected++
+			return err
+		}
+		return s.waitError(ctx)
+	}
+	return nil
+}
+
+// An operation deadline or explicit cancellation is not local shedding.
+func (s *managerState) waitError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.admissionStats.TimedOut++
+	return ErrQueueTimeout
+}
+
+func takeSlot(ctx context.Context, slots chan struct{}, immediate bool) error {
+	if slots == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if immediate {
+		select {
+		case slots <- struct{}{}:
+			return nil
+		default:
+			return ErrQueueFull
+		}
+	}
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
@@ -61,7 +141,7 @@ func (s *managerState) release(d *destination) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d.inFlight--
-	d.admit()
+	s.admit(d)
 }
 
 func (s *managerState) releaseSlots(d *destination, slots chan struct{}) {
@@ -97,6 +177,7 @@ func (b *bucket) resize(now time.Time, oldRate, newRate int) {
 }
 
 func (s *managerState) setLimits(c configFile) {
+	s.setAdmission(c.Admission)
 	changed := c.Parallel != s.parallel || c.AIMD != s.aimd
 	if c.RetryPerMinute == s.rate && !changed &&
 		s.relative.Retry.equal(c.RelativeBudgets.Retry) && s.relative.Hedge.equal(c.RelativeBudgets.Hedge) {
@@ -118,7 +199,7 @@ func (s *managerState) setLimits(c configFile) {
 			}
 			d.epoch++
 			d.successes = 0
-			d.admit()
+			s.admit(d)
 		}
 	}
 	s.rate = c.RetryPerMinute
@@ -126,9 +207,8 @@ func (s *managerState) setLimits(c configFile) {
 	s.aimd = c.AIMD
 }
 
+// The caller holds mu.
 func (s *managerState) target(host string) *destination {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if d := s.hosts[host]; d != nil {
 		return d
 	}
@@ -136,7 +216,7 @@ func (s *managerState) target(host string) *destination {
 	if len(s.hosts) >= 512 {
 		return nil
 	}
-	d := &destination{limit: s.parallel}
+	d := &destination{host: host, limit: s.parallel}
 	s.hosts[host] = d
 	return d
 }

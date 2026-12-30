@@ -11,6 +11,8 @@ import (
 // Validation fills in defaults. A saved policy must still validate and
 // have the same revision after a reload.
 func FuzzConfig(f *testing.F) {
+	f.Add([]byte(`{"admission":{"max_queued":64,"max_queued_per_host":4,"max_queue_wait_ms":100,"idle_ttl_seconds":300}}`))
+	f.Add([]byte(`{"admission":{"shed_when_busy":true}}`))
 	f.Add([]byte(`{"relative_budgets":{"retry":{"percent":10,"burst":3},"hedge":{"percent":5}}}`))
 	f.Add([]byte(`{"aimd":{"enabled":true,"min_limit":2,"success_threshold":5,"decrease_percent":25,"target_latency_ms":500}}`))
 	f.Add([]byte(`{"policies":{"api":{"mode":"system"}},"failure_windows":{"api":{"size":100,"seconds":30,"min_samples":20,"failure_percent":50}}}`))

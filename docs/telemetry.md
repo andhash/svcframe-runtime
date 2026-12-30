@@ -3,7 +3,7 @@
 [Overview](../README.md) · [HTTP](http.md) · [Outbound requests](egress.md) · [Runnable example](../telemetry/examples/service/main.go)
 
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry)
-requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.4.2.
+requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.5.0.
 The root module and `egress` still use only the standard library.
 Install telemetry separately in your application.
 
@@ -111,6 +111,10 @@ if err != nil {
 }
 defer reg.Unregister()
 ```
+
+For [queue and eviction counters](egress.md#bounded-queues-and-load-shedding),
+read `manager.AdmissionStats()` or `admission_stats` on the control socket.
+The telemetry v0.1.0 exporter does not expose these counters.
 
 Each collection reads one `manager.View()` snapshot, including operations
 started with the original `manager.Run`. No polling goroutine is needed.

@@ -99,6 +99,14 @@ An omitted kind reverts to the shared fixed budget. For example,
 Send `"relative_budgets": {}` to restore both fixed budgets. GET and saved
 files omit the field in that mode. Only the rules enter the revision.
 
+From v0.5.0, `config.admission` controls [queue limits, load shedding](egress.md#bounded-queues-and-load-shedding)
+and [idle destination expiry](egress.md#idle-destination-expiry). Omission
+on PUT preserves all five settings. A supplied object replaces them. Send
+`"admission": {}` to restore the original behavior and omit the field from
+saved files. While enabled, responses include read-only `admission_stats`
+with live `destinations` and `waiting` counts and cumulative `rejected`,
+`timed_out` and `evicted` counts. These do not enter the revision.
+
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
 | `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
@@ -148,7 +156,9 @@ history. Inspect the manager that actually runs the outbound requests.
 | --- | --- |
 | `ErrPolicy` | Check `config.enabled` and the exact policy name. `Run` requires a name. |
 | `ErrOpen` | No eligible route was available for the first attempt. Inspect `routes[].state` and `retry_at`. Recovery probes use real traffic. |
-| `ErrBusy` | The manager already tracks 512 destinations. Editing policies does not free destination slots. Check how the application chooses destination hosts and ports. |
+| `ErrBusy` | All 512 destination entries are in use or retained. Check host selection and `admission.idle_ttl_seconds`. |
+| `ErrQueueFull` | The host or global FIFO has reached its cap, or `shed_when_busy` prevented waiting. Inspect `admission_stats.rejected`. |
+| `ErrQueueTimeout` | A host or application slot was unavailable within `max_queue_wait_ms`. Inspect `admission_stats.timed_out`. |
 | `suppressed_retries` increases | A retry or hedge lacked a manager or destination token. Inspect `relative_budgets` and `retries_per_minute`. |
 | `egress attempt endpoint mismatch` | Match the hostname and effective port passed to `Run` and make only one `Do` call per callback. |
 | `bound egress cannot use a proxy` | Check the client's proxy function and environment for this URL. A bound route needs a direct connection. |
@@ -181,6 +191,9 @@ pools. They share the following state with new operations.
   `max_parallel_per_host` lets existing work finish and queues new attempts
   until usage falls below the limit. With fixed limits, raising it admits
   waiting attempts immediately, up to the new limit.
+- **Admission** changes affect new attempts. Existing waiters keep their
+  deadlines and position. Lowering a queue limit can temporarily leave
+  more waiters than the new cap. Expiration never removes an active operation.
 - **AIMD** retains the learned limit and success count on unrelated edits.
   Changing the rule or ceiling clamps the current limit to the new bounds,
   clears partial success counts and ignores feedback from attempts already
@@ -197,7 +210,7 @@ pools. They share the following state with new operations.
 
 For example, adding a policy while a route is cooling down leaves its
 `retry_at` unchanged. The next request still needs an eligible route.
-The manager keeps its destination table and recent events across updates.
+The manager retains recent events and unexpired destinations across updates.
 After a process restart, a file-backed manager reloads the configured
 limits and policies. Route history and relative balances start empty.
 Time-based buckets start full.

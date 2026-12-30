@@ -247,20 +247,34 @@ func Retry(ctx context.Context) {
 		a.result = outcome{reason: "application", retry: true}
 	}
 }
-func acquire(ctx context.Context, slots chan struct{}) error {
-	if slots == nil {
-		return ctx.Err()
+
+// Select a generation and pin its destination together so expiration
+// cannot detach the state of a queued, running or backing-off operation.
+func (m *Manager) begin(name, rawURL string) (*generation, Policy, *destination, error) {
+	u, parseErr := url.Parse(rawURL)
+	host, endpointErr := endpoint(u)
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	g := m.current.Load()
+	p, ok := g.cfg.Policies[name]
+	if !ok || !g.cfg.Enabled {
+		return nil, Policy{}, nil, ErrPolicy
 	}
-	select {
-	case slots <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if parseErr != nil || endpointErr != nil {
+		return nil, Policy{}, nil, errors.New("invalid egress endpoint")
 	}
+	g.expireIdle()
+	d := g.target(host)
+	if d == nil {
+		return nil, Policy{}, nil, ErrBusy
+	}
+	d.users++
+	return g, p, d, nil
 }
 
 // Run executes fn under the named policy for rawURL. The policy deadline
-// covers slot waits, attempts and backoff. Each invocation must build a
+// covers slot waits, attempts and backoff. [AdmissionConfig] can reject
+// waits with [ErrQueueFull] or [ErrQueueTimeout]. Each invocation must build a
 // fresh request with its supplied context, including any body and signature.
 // If the policy deadline expires while waiting for response headers after
 // a successful write, the breaker counts a route failure. A timeout in the
@@ -288,43 +302,25 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 	if m == nil {
 		return zero, ErrPolicy
 	}
-	g := m.current.Load()
-	p, ok := g.cfg.Policies[name]
-	if !ok || !g.cfg.Enabled {
-		return zero, ErrPolicy
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return zero, errors.New("invalid egress endpoint")
-	}
-	host, err := endpoint(u)
+	g, p, d, err := m.begin(name, rawURL)
 	if err != nil {
 		return zero, err
 	}
-	d := g.target(host)
-	if d == nil {
-		return zero, ErrBusy
-	}
+	defer g.unpin(d)
+	host := d.host
 	ctx, cancel := context.WithTimeout(parent, time.Duration(p.Deadline)*time.Millisecond)
 	defer cancel()
 	skip := map[string]bool{}
 	var last error
 	for n := 0; n < p.Attempts; n++ {
-		if err := ctx.Err(); err != nil {
-			return zero, err
+		kind, err := g.acquire(ctx, d, opt.Slots, n > 0)
+		if kind == deniedRetry {
+			return zero, last
 		}
-		kind := primary
-		if n > 0 {
-			kind = g.prepareRetry(d)
-			if kind == deniedRetry {
-				return zero, last
+		if err != nil {
+			if last != nil && errors.Is(err, ErrOverloaded) {
+				return zero, errors.Join(last, err)
 			}
-		}
-		if err := g.acquire(ctx, d); err != nil {
-			return zero, err
-		}
-		if err := acquire(ctx, opt.Slots); err != nil {
-			g.release(d)
 			return zero, err
 		}
 		lease := g.pick(d, host, name, skip, kind)

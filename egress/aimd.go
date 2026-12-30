@@ -79,7 +79,7 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
 			d.successes = 0
 			d.limit++
 			// Reserve the new slot for a waiter before unlocking.
-			d.admit()
+			s.admit(d)
 		}
 		return
 	case "http_408", "http_429", "http_503", "http_504", "connect_timeout", "response_timeout":
@@ -105,6 +105,7 @@ type AdaptiveLimit struct {
 func (m *Manager) AdaptiveLimits() []AdaptiveLimit {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
+	m.current.Load().expireIdle()
 	return m.state.adaptiveLimits()
 }
 

@@ -144,13 +144,17 @@ func (s *managerState) allowRetryWait(d *destination) bool {
 	return s.checkRelative(s.credit.retry, d.credit.retry)
 }
 
-// Preserve the original charge before queueing in fixed mode. In relative
-// mode check early, then debit at route selection so a failed slot wait or
-// an open circuit cannot consume credit. Another retry can win the race.
+// Preserve the legacy fixed charge before queueing unless admission
+// controls are active. Defer the debit for bounded waits and relative
+// budgets so a rejected attempt cannot consume credit. The caller holds mu.
 func (s *managerState) prepareRetry(d *destination) admission {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.relative.Retry == nil {
+		if s.admission.limitsWait() {
+			if s.checkFixed(d) {
+				return pendingRetry
+			}
+			return deniedRetry
+		}
 		if s.spendFixed(d) {
 			return prepaidRetry
 		}
