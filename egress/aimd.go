@@ -78,6 +78,7 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
 		if d.successes >= a.SuccessThreshold {
 			d.successes = 0
 			d.limit++
+			s.increases++
 			// Reserve the new slot for a waiter before unlocking.
 			s.admit(d)
 		}
@@ -86,7 +87,11 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
 	default:
 		return
 	}
+	previous := d.limit
 	d.limit = max(a.MinLimit, d.limit*(100-a.DecreasePercent)/100)
+	if d.limit < previous {
+		s.decreases++
+	}
 	d.successes = 0
 	d.epoch++
 }

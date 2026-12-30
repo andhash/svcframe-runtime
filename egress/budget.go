@@ -118,10 +118,29 @@ func (s *managerState) spendRelative(global, host *int) bool {
 }
 
 func (s *managerState) spendHedge(d *destination) bool {
+	var ok bool
 	if s.relative.Hedge == nil {
-		return s.spendFixed(d)
+		ok = s.spendFixed(d)
+	} else {
+		ok = s.spendRelative(&s.credit.hedge, &d.credit.hedge)
 	}
-	return s.spendRelative(&s.credit.hedge, &d.credit.hedge)
+	if !ok {
+		s.hedgeDenied++
+	}
+	return ok
+}
+
+func (s *managerState) spendRetry(d *destination) bool {
+	var ok bool
+	if s.relative.Retry == nil {
+		ok = s.spendFixed(d)
+	} else {
+		ok = s.spendRelative(&s.credit.retry, &d.credit.retry)
+	}
+	if ok {
+		s.retrySpent++
+	}
+	return ok
 }
 
 type admission uint8
@@ -155,7 +174,7 @@ func (s *managerState) prepareRetry(d *destination) admission {
 			}
 			return deniedRetry
 		}
-		if s.spendFixed(d) {
+		if s.spendRetry(d) {
 			return prepaidRetry
 		}
 		return deniedRetry
@@ -175,10 +194,7 @@ func (s *managerState) account(d *destination, kind admission) bool {
 		return true
 	case pendingRetry:
 		// The rule may have changed while queued.
-		if s.relative.Retry == nil {
-			return s.spendFixed(d)
-		}
-		return s.spendRelative(&s.credit.retry, &d.credit.retry)
+		return s.spendRetry(d)
 	}
 	return kind == prepaidRetry
 }

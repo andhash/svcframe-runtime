@@ -72,20 +72,22 @@ type routeState struct {
 // Limits belong to the manager, including attempts queued or running under
 // older configurations. mu also protects the mutable maps shared by revisions.
 type managerState struct {
-	mu             sync.Mutex
-	hosts          map[string]*destination
-	admission      AdmissionConfig
-	admissionStats AdmissionStats
-	nextExpiry     time.Time
-	parallel       int
-	aimd           AIMDConfig
-	rate           int
-	budget         bucket
-	relative       RelativeBudgets
-	credit         relativeCredit
-	suppressed     uint64
-	hedges         HedgeStats
-	events         []Event
+	mu                      sync.Mutex
+	hosts                   map[string]*destination
+	admission               AdmissionConfig
+	admissionStats          AdmissionStats
+	nextExpiry              time.Time
+	parallel                int
+	aimd                    AIMDConfig
+	rate                    int
+	budget                  bucket
+	relative                RelativeBudgets
+	credit                  relativeCredit
+	suppressed              uint64
+	retrySpent, hedgeDenied uint64
+	increases, decreases    uint64
+	hedges                  HedgeStats
+	events                  []Event
 }
 
 func (s *managerState) record(e Event) {

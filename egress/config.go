@@ -16,8 +16,9 @@
 //
 // [Manager.View] exposes a snapshot of settings and diagnostics. A service
 // can optionally expose this state over a Unix socket with [Manager.Listen].
-// The separate [telemetry module] can trace each attempt and export route
-// counts and suppressed retries without wrapping the HTTP transport.
+// [Manager.Metrics] aggregates route, admission, AIMD, hedge and budget
+// statistics. The separate [telemetry module] exports OpenTelemetry and
+// Prometheus metrics without wrapping the HTTP transport.
 //
 // [telemetry module]: https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry
 package egress
