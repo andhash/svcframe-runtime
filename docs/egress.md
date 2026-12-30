@@ -153,6 +153,14 @@ route and budget for another attempt.
 | Temporary application failure | Call `Retry(attempt)` and return an error. This marks an otherwise unclassified outcome for a same-address retry. |
 | Certificate verification failure, ordinary `4xx` such as `401`, cancellation or an unmarked application error | Stop. |
 
+Before waiting for backoff or `Retry-After`, `Run` checks the global and
+destination retry budgets. If either lacks a token, `Run` returns the
+last error immediately, even if a refill would occur during the delay.
+This applies to both per-minute and relative budgets, including
+sequential retries in `RunHedged`.
+The wait reserves no tokens. After the delay, the manager checks the live
+budget again because another operation may have spent the last token.
+
 A route failure can switch the **current** operation to a backup before
 the circuit breaker opens. Later operations start at the first eligible
 address again. A successful backup is not a permanent preference.

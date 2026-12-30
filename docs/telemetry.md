@@ -3,7 +3,7 @@
 [Overview](../README.md) · [HTTP](http.md) · [Outbound requests](egress.md) · [Runnable example](../telemetry/examples/service/main.go)
 
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry)
-requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.4.1.
+requires Go 1.26+ and supports SvcFrame Runtime v0.1.3 through v0.4.2.
 The root module and `egress` still use only the standard library.
 Install telemetry separately in your application.
 

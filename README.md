@@ -16,7 +16,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.4.1
+go get github.com/andhash/svcframe-runtime@v0.4.2
 ```
 
 | Import path | Go package | Use for |
@@ -115,10 +115,12 @@ sequential. Try the [loopback example](egress/example_test.go).
 go test -v -count=1 -run '^ExampleRunHedged$' ./egress
 ```
 
-In v0.4.1, [relative budgets](docs/egress.md#relative-budgets) can give
+[Relative budgets](docs/egress.md#relative-budgets) can give
 retries and hedges separate shares of primary traffic. For example, a 5%
 hedge budget earns one copy per 20 primary attempts. Existing configurations
-keep the shared per-minute budget.
+keep the shared per-minute budget. In v0.4.2, if the retry budget is
+exhausted, `Run` returns the last error without waiting for backoff or
+`Retry-After`.
 
 ## Metrics and tracing
 

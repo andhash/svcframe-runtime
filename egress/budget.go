@@ -100,9 +100,16 @@ func (c *relativeCredit) earn(b RelativeBudgets) {
 	}
 }
 
-func (s *managerState) spendRelative(global, host *int) bool {
-	if *global < attemptCost || *host < attemptCost {
+func (s *managerState) checkRelative(global, host int) bool {
+	if global < attemptCost || host < attemptCost {
 		s.suppressed++
+		return false
+	}
+	return true
+}
+
+func (s *managerState) spendRelative(global, host *int) bool {
+	if !s.checkRelative(*global, *host) {
 		return false
 	}
 	*global -= attemptCost
@@ -126,6 +133,17 @@ const (
 	deniedRetry
 )
 
+// Skip backoff if either balance is insufficient. The wait reserves no
+// tokens. After it, prepareRetry checks the current rules and balances.
+func (s *managerState) allowRetryWait(d *destination) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.relative.Retry == nil {
+		return s.checkFixed(d)
+	}
+	return s.checkRelative(s.credit.retry, d.credit.retry)
+}
+
 // Preserve the original charge before queueing in fixed mode. In relative
 // mode check early, then debit at route selection so a failed slot wait or
 // an open circuit cannot consume credit. Another retry can win the race.
@@ -138,8 +156,7 @@ func (s *managerState) prepareRetry(d *destination) admission {
 		}
 		return deniedRetry
 	}
-	if s.credit.retry < attemptCost || d.credit.retry < attemptCost {
-		s.suppressed++
+	if !s.checkRelative(s.credit.retry, d.credit.retry) {
 		return deniedRetry
 	}
 	return pendingRetry

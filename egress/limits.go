@@ -141,13 +141,20 @@ func (s *managerState) target(host string) *destination {
 	return d
 }
 
-// The caller holds mu. Hedges reserve capacity and spend credit atomically.
-func (s *managerState) spendFixed(d *destination) bool {
+// The caller holds mu. Refill both buckets without spending a token.
+func (s *managerState) checkFixed(d *destination) bool {
 	now := time.Now()
 	s.budget.refill(now, s.rate)
 	d.budget.refill(now, min(s.rate, 10))
 	if s.budget.tokens < 1 || d.budget.tokens < 1 {
 		s.suppressed++
+		return false
+	}
+	return true
+}
+
+func (s *managerState) spendFixed(d *destination) bool {
+	if !s.checkFixed(d) {
 		return false
 	}
 	s.budget.tokens--

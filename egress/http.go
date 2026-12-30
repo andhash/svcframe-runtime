@@ -269,9 +269,11 @@ func acquire(ctx context.Context, slots chan struct{}) error {
 //
 // Returning nil ends the operation even for an HTTP error status. A retry
 // requires a non-nil error, a retryable outcome, ReplaySafe and available
-// budget. Report read failures with [BodyError] and transient application
-// failures with [Retry]. Let Run own the retry loop. Run always invokes
-// fn sequentially. Use [RunHedged] to opt into concurrent attempts.
+// budget. If the retry budget is exhausted, Run returns the last error
+// without waiting for backoff or Retry-After. Report read failures with
+// [BodyError] and transient application failures with [Retry]. Let Run own
+// the retry loop. Run always invokes fn sequentially. Use [RunHedged]
+// to opt into concurrent attempts.
 func (m *Manager) Run(parent context.Context, name, rawURL string, opt Options, fn func(context.Context) error) error {
 	_, err := run(parent, m, name, rawURL, opt, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, fn(ctx)
@@ -364,7 +366,7 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 			}
 		}
 		delay := max(result.delay, time.Duration(50+rand.IntN(101))*time.Millisecond<<n)
-		if !fits(ctx, delay) {
+		if !fits(ctx, delay) || !g.allowRetryWait(d) {
 			return zero, last
 		}
 		select {
