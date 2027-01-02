@@ -84,6 +84,12 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration, no
 			d.successes = 0
 			d.limit++
 			if s.recovery.Enabled {
+				if threshold < a.SuccessThreshold {
+					s.recoveryTotals.AcceleratedIncreases++
+				}
+				if d.limit == d.recovery.peak {
+					s.recoveryTotals.Completed++
+				}
 				d.recovery.increased(d.limit)
 			}
 			s.increases++
@@ -98,6 +104,12 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration, no
 	previous := d.limit
 	d.limit = max(a.MinLimit, d.limit*(100-a.DecreasePercent)/100)
 	if s.recovery.Enabled {
+		if d.limit < previous && previous >= d.recovery.peak {
+			s.recoveryTotals.Started++
+		}
+		if d.recovery.progress && !now.Before(d.recovery.blockedUntil) {
+			s.recoveryTotals.Cooldowns++
+		}
 		d.recovery.overload(previous, d.limit, now, s.recovery.CooldownMS)
 	}
 	if d.limit < previous {

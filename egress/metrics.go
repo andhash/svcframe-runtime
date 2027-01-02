@@ -42,16 +42,91 @@ type Metrics struct {
 	Load                           AdmissionStats
 }
 
+// ProbeMetrics counts half-open attempts. A success may be only one of
+// several required to close a circuit. Neutral covers outcomes that provide
+// no health signal. Discarded counts probes invalidated by a rule change.
+type ProbeMetrics struct {
+	InFlight                                                 int
+	Started, Succeeded, Failed, Neutral, Canceled, Discarded uint64
+}
+
+func (p *ProbeMetrics) start() {
+	p.Started++
+	p.InFlight++
+}
+
+func (p *ProbeMetrics) discard() {
+	p.InFlight--
+	p.Discarded++
+}
+
+func (p *ProbeMetrics) finish(result outcome, failed, success bool) {
+	p.InFlight--
+	switch {
+	case result.reason == "canceled":
+		p.Canceled++
+	case failed:
+		p.Failed++
+	case success:
+		p.Succeeded++
+	default:
+		p.Neutral++
+	}
+}
+
+// ServiceBreakerMetrics aggregates HTTP circuits. Rejected counts operations
+// denied before the first attempt. Openings includes failed probes that
+// reopen a circuit. Recoveries counts transitions back to closed.
+type ServiceBreakerMetrics struct {
+	Enabled                                  bool
+	Closed, Open, HalfOpen                   int
+	Failures, Openings, Rejected, Recoveries uint64
+	Probes                                   ProbeMetrics
+}
+
+// AIMDRecoveryMetrics describes accelerated recovery. Enabled requires both
+// AIMD and recovery. Active counts destinations below their pre-overload
+// limit. Accelerating counts those eligible for a lower success threshold.
+// CoolingDown includes guards still active after reaching the previous limit.
+// Cooldowns counts entries into protection, excluding extensions.
+type AIMDRecoveryMetrics struct {
+	Enabled                                             bool
+	Active, Accelerating, CoolingDown                   int
+	Started, AcceleratedIncreases, Cooldowns, Completed uint64
+}
+
+// RecoveryMetrics extends [Metrics] without changing its layout. Counters
+// span the manager lifetime, including rule changes and idle expiry.
+type RecoveryMetrics struct {
+	Metrics
+	ServiceBreaker ServiceBreakerMetrics
+	RouteProbes    ProbeMetrics
+	AIMDRecovery   AIMDRecoveryMetrics
+}
+
 // Metrics reads a consistent snapshot, including calls to [RunHedged].
 // As with [Manager.View], it reclaims expired destinations. It does not
 // consume tokens, update refill times or change the configuration revision.
 func (m *Manager) Metrics() Metrics {
+	return m.MetricsWithRecovery().Metrics
+}
+
+// MetricsWithRecovery reads [Manager.Metrics] and recovery data under
+// the same lock. It does not advance probe or AIMD recovery state.
+func (m *Manager) MetricsWithRecovery() RecoveryMetrics {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	g := m.current.Load()
 	g.expireIdle()
 	now := time.Now()
-	out := Metrics{
+	out := RecoveryMetrics{
+		ServiceBreaker: g.serviceTotals,
+		RouteProbes:    g.routeProbes,
+		AIMDRecovery:   g.recoveryTotals,
+	}
+	out.ServiceBreaker.Enabled = g.serviceBreaker.Enabled
+	out.AIMDRecovery.Enabled = g.aimd.Enabled && g.recovery.Enabled
+	out.Metrics = Metrics{
 		AIMDEnabled: g.aimd.Enabled, Increases: g.increases, Decreases: g.decreases,
 		Hedges: g.hedges, Admission: g.admission, Load: g.stats(),
 		RetryBudget: BudgetMetrics{Spent: g.retrySpent, Denied: g.suppressed - g.hedgeDenied},
@@ -62,6 +137,26 @@ func (m *Manager) Metrics() Metrics {
 	out.HedgeBudget.setBalance(g.relative.Hedge, g.credit.hedge, g.rate, fixed)
 	for _, d := range g.hosts {
 		out.InFlight += d.inFlight
+		if d.service != nil {
+			switch d.service.State {
+			case "closed":
+				out.ServiceBreaker.Closed++
+			case "open":
+				out.ServiceBreaker.Open++
+			case "half_open":
+				out.ServiceBreaker.HalfOpen++
+			}
+		}
+		if out.AIMDRecovery.Enabled {
+			if d.limit < d.recovery.peak {
+				out.AIMDRecovery.Active++
+			}
+			if now.Before(d.recovery.blockedUntil) {
+				out.AIMDRecovery.CoolingDown++
+			} else if d.limit < d.recovery.midpoint && g.recovery.SuccessThreshold < g.aimd.SuccessThreshold {
+				out.AIMDRecovery.Accelerating++
+			}
+		}
 		if g.aimd.Enabled {
 			if out.MinLimit == 0 || d.limit < out.MinLimit {
 				out.MinLimit = d.limit

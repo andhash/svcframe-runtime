@@ -75,6 +75,10 @@ type managerState struct {
 	mu                      sync.Mutex
 	hosts                   map[string]*destination
 	serviceBreaker          ServiceBreakerConfig
+	serviceTotals           ServiceBreakerMetrics
+	routeProbes             ProbeMetrics
+	recoveryTotals          AIMDRecoveryMetrics
+	waitObservers           []*waitObserver
 	admission               AdmissionConfig
 	admissionStats          AdmissionStats
 	nextExpiry              time.Time
@@ -194,7 +198,7 @@ func (g *generation) pick(d *destination, host, policy string, skip map[string]b
 	defer g.mu.Unlock()
 	if d.service.blocked(kind != primary) {
 		if kind == primary {
-			d.service.Rejected++
+			g.rejectService(d)
 		}
 		return lease{serviceDenied: true}
 	}
@@ -227,10 +231,17 @@ func (g *generation) reserve(d *destination, host, addr string) lease {
 		r = &routeState{Route: Route{Host: host, Address: addr, State: "closed"}}
 		g.routes[addr][host] = r
 	}
+	if r.probing {
+		g.routeProbes.start()
+	}
+	serviceProbe := d.service.reserve()
+	if serviceProbe {
+		g.serviceTotals.Probes.start()
+	}
 	return lease{
 		route: r, epoch: r.epoch, probe: r.probing,
 		dest: d, limitEpoch: d.epoch,
-		serviceEpoch: d.serviceEpoch, serviceProbe: d.service.reserve(),
+		serviceEpoch: d.serviceEpoch, serviceProbe: serviceProbe,
 	}
 }
 
@@ -241,7 +252,14 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 	completed := time.Now()
 	now := completed.UTC()
 	r := l.route
-	if l.dest.service != nil {
+	if l.probe {
+		if r.epoch != l.epoch {
+			g.routeProbes.discard()
+		} else {
+			g.routeProbes.finish(result, result.link, result.reason == "")
+		}
+	}
+	if l.dest.service != nil || l.serviceProbe {
 		g.finishService(l, policy, result, completed)
 	}
 	if result.reason == "canceled" {

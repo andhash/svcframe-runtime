@@ -46,7 +46,7 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 	}
 	if d.service.blocked(retry) {
 		if !retry {
-			d.service.Rejected++
+			s.rejectService(d)
 		}
 		s.mu.Unlock()
 		return primary, ErrServiceOpen
@@ -79,11 +79,24 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 	if waiter != nil || (slots != nil && !a.ShedWhenBusy) {
 		stop = d.tripSignal()
 	}
+	observers := s.waitObservers
+	var started time.Time
+	var clock *time.Time
+	if stop != nil && len(observers) != 0 {
+		clock = &started
+		if waiter != nil {
+			started = time.Now()
+		}
+	}
 	s.mu.Unlock()
-	return kind, s.waitForSlots(ctx, d, slots, a, waiter, stop, retry)
+	err := s.waitForSlots(ctx, d, slots, a, waiter, stop, retry, clock)
+	if !started.IsZero() {
+		s.reportWait(ctx, d, slots, observers, time.Since(started), err)
+	}
+	return kind, err
 }
 
-func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots chan struct{}, a AdmissionConfig, waiter *list.Element, stop <-chan struct{}, retry bool) error {
+func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots chan struct{}, a AdmissionConfig, waiter *list.Element, stop <-chan struct{}, retry bool, clock *time.Time) error {
 	wait := ctx
 	if a.MaxQueueWaitMS > 0 && (waiter != nil || slots != nil) {
 		var cancel context.CancelFunc
@@ -115,7 +128,7 @@ func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots c
 			return s.waitError(ctx, d, stop, retry)
 		}
 	}
-	if err := takeSlot(wait, slots, a.ShedWhenBusy, stop); err != nil {
+	if err := takeSlot(wait, slots, a.ShedWhenBusy, stop, clock); err != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		d.inFlight--
@@ -136,8 +149,8 @@ func (s *managerState) waitError(ctx context.Context, d *destination, stop <-cha
 	}
 	select {
 	case <-stop:
-		if !retry && d.service != nil {
-			d.service.Rejected++
+		if !retry {
+			s.rejectService(d)
 		}
 		return ErrServiceOpen
 	default:
@@ -146,7 +159,7 @@ func (s *managerState) waitError(ctx context.Context, d *destination, stop <-cha
 	return ErrQueueTimeout
 }
 
-func takeSlot(ctx context.Context, slots chan struct{}, immediate bool, stop <-chan struct{}) error {
+func takeSlot(ctx context.Context, slots chan struct{}, immediate bool, stop <-chan struct{}, clock *time.Time) error {
 	if slots == nil || ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -156,6 +169,19 @@ func takeSlot(ctx context.Context, slots chan struct{}, immediate bool, stop <-c
 			return nil
 		default:
 			return ErrQueueFull
+		}
+	}
+	// Only start a separate clock if there was no preceding FIFO wait.
+	if clock != nil && clock.IsZero() {
+		select {
+		case slots <- struct{}{}:
+			return nil
+		case <-stop:
+			return ErrServiceOpen
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			*clock = time.Now()
 		}
 	}
 	select {

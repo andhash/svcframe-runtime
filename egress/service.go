@@ -167,10 +167,20 @@ func (s *serviceState) reserve() bool {
 	return true
 }
 
+func (m *managerState) rejectService(d *destination) {
+	m.serviceTotals.Rejected++
+	if d.service != nil {
+		d.service.Rejected++
+	}
+}
+
 // Complete the HTTP circuit separately from both AIMD and the route epoch.
 func (m *managerState) finishService(l lease, policy string, result outcome, now time.Time) {
 	s := l.dest.service
 	if s == nil || l.serviceEpoch != l.dest.serviceEpoch {
+		if l.serviceProbe {
+			m.serviceTotals.Probes.discard()
+		}
 		return
 	}
 	s.Probing = false
@@ -178,11 +188,15 @@ func (m *managerState) finishService(l lease, policy string, result outcome, now
 	status := result.status
 	failed := status >= 500 && status <= 599 || status == 408 && c.Include408 || status == 429 && c.Include429
 	success := status >= 200 && status < 300 && result.reason == ""
+	if l.serviceProbe {
+		m.serviceTotals.Probes.finish(result, failed, success)
+	}
 	if result.reason == "canceled" || !failed && !success {
 		return
 	}
 	if failed {
 		s.Failures++
+		m.serviceTotals.Failures++
 		s.LastStatus = status
 	}
 	if !l.serviceProbe {
@@ -205,6 +219,7 @@ func (m *managerState) finishService(l lease, policy string, result outcome, now
 		if s.recoveries < c.RecoveryThreshold {
 			return
 		}
+		m.serviceTotals.Recoveries++
 		s.State = "closed"
 		s.Until = time.Time{}
 		s.backoff = 0
@@ -217,6 +232,7 @@ func (m *managerState) finishService(l lease, policy string, result outcome, now
 	}
 	s.State = "open"
 	s.Openings++
+	m.serviceTotals.Openings++
 	s.failures, s.recoveries = 0, 0
 	s.history = failureHistory{}
 	capDelay := time.Duration(c.MaxCooldownMS) * time.Millisecond
