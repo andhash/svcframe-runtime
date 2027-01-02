@@ -76,7 +76,7 @@ func TestServiceBreakerCompatibility(t *testing.T) {
 		t.Fatal("legacy behavior changed")
 	}
 	for _, bad := range []ServiceBreakerConfig{
-		{FailureThreshold: -1}, {FailureThreshold: 10001}, {RecoveryThreshold: -1}, {RecoveryThreshold: 101},
+		{JitterPercent: -1}, {JitterPercent: 51}, {FailureThreshold: -1}, {FailureThreshold: 10001}, {RecoveryThreshold: -1}, {RecoveryThreshold: 101},
 		{CooldownMS: -1}, {CooldownMS: 100, MaxCooldownMS: 99}, {MaxCooldownMS: 86400001},
 		{Window: FailureWindow{Size: 2, MinSamples: 3, FailurePercent: 50}},
 	} {
@@ -583,6 +583,38 @@ func TestServiceBreakerProbeKeepsFullFailoverDeadline(t *testing.T) {
 		})
 		if err != upstream || calls != 2 || m.Metrics().RetryBudget.Spent != 0 || circuit(t, m, "open").Probes != 2 {
 			t.Fatal(err, calls, m.Metrics())
+		}
+	})
+}
+
+func TestServiceBreakerJitterHonorsRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := fixture(t)
+		setService(t, m, ServiceBreakerConfig{Enabled: true, FailureThreshold: 1, CooldownMS: 100, MaxCooldownMS: 1000, JitterPercent: 50})
+		for _, nominal := range []time.Duration{100, 200, 400, 800, 1000, 1000} {
+			serviceCall(t, m, 503)
+			pause := time.Until(circuit(t, m, "open").Until)
+			nominal *= time.Millisecond
+			if pause < nominal/2 || pause > nominal {
+				t.Fatal(pause, nominal)
+			}
+			time.Sleep(pause)
+		}
+		serviceCall(t, m, 200)
+		for _, after := range []time.Duration{700 * time.Millisecond, 3 * time.Second} {
+			err := m.Run(t.Context(), "quotes", example, Options{}, func(ctx context.Context) error {
+				_ = serviceResponse(503)(ctx)
+				ctx.Value(attemptKey{}).(*attempt).result.delay = after
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pause := time.Until(circuit(t, m, "open").Until)
+			if pause != min(after, time.Second) {
+				t.Fatal(after, pause)
+			}
+			time.Sleep(pause)
 		}
 	})
 }

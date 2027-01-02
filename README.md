@@ -104,6 +104,8 @@ Five consecutive HTTP 5xx responses pause calls to that host and port
 across all source IPs. New calls return `egress.ErrServiceOpen`. After
 one second a single live request can probe recovery. The existing route
 breaker continues to track network failures independently.
+For periodic outages, `"jitter_percent": 50` inside `service_breaker`
+spreads probes over the second half of each pause.
 
 Add `"aimd": {"enabled": true}` to the egress configuration
 to enable [adaptive concurrency](docs/egress.md#adaptive-concurrency).

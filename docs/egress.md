@@ -658,6 +658,7 @@ The option is off by default and works independently of AIMD.
 | `recovery_threshold` | 1 | Successful probes to close, 1–100 |
 | `cooldown_ms` | 1000 | First pause, 1–86400000 ms |
 | `max_cooldown_ms` | Larger of 30000 and `cooldown_ms` | Cap between `cooldown_ms` and 86400000 ms |
+| `jitter_percent` | 0 | Reduce each pause by a uniformly random fraction up to this percentage, 0–50 |
 | `include_408`, `include_429` | false | Also count the corresponding status. Enable only if it signals a destination-wide failure |
 | `window` | disabled | A [sliding window](#sliding-failure-windows) over HTTP outcomes, replacing `failure_threshold` |
 
@@ -686,6 +687,12 @@ receives its result. A fresh sample starts after recovery.
    reopens the circuit and doubles the backoff. A longer `Retry-After` on
    the triggering error can extend the pause up to `max_cooldown_ms`.
    Short pauses detect recovery sooner at the cost of more probes.
+
+When outages recur at regular intervals, a fixed schedule can keep probes
+in the unavailable phase. Set `"jitter_percent":50` to spread probes.
+A nominal pause of 1 s then lasts between 500 ms and 1 s. Each draw is
+independent. The next exponential step uses the nominal pause. Jitter
+never shortens the capped `Retry-After` delay.
 
 Use `m.ServiceCircuits()` to see states, next probe times, failures,
 openings, probes and first-attempt rejections. Route metrics and `ErrOpen`

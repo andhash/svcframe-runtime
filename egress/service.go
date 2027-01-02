@@ -5,6 +5,7 @@ package egress
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sort"
 	"time"
 )
@@ -29,7 +30,11 @@ type ServiceBreakerConfig struct {
 	CooldownMS int `json:"cooldown_ms"`
 	// MaxCooldownMS caps backoff and Retry-After. Defaults to the larger
 	// of 30000 and CooldownMS, with an upper bound of 86400000.
-	MaxCooldownMS int  `json:"max_cooldown_ms"`
+	MaxCooldownMS int `json:"max_cooldown_ms"`
+	// JitterPercent (0..50) shortens each pause by a random fraction
+	// up to this percentage to avoid synchronized probes. Zero keeps a
+	// fixed schedule. The capped Retry-After still sets a lower bound.
+	JitterPercent int  `json:"jitter_percent,omitempty"`
 	Include408    bool `json:"include_408,omitempty"`
 	Include429    bool `json:"include_429,omitempty"`
 	// A nonzero Window replaces FailureThreshold with a failure rate.
@@ -59,6 +64,9 @@ func (c *ServiceBreakerConfig) validate() error {
 	}
 	if c.CooldownMS < 1 || c.MaxCooldownMS < c.CooldownMS || c.MaxCooldownMS > 86400000 {
 		return errors.New("invalid service_breaker cooldown")
+	}
+	if c.JitterPercent < 0 || c.JitterPercent > 50 {
+		return errors.New("invalid service_breaker jitter_percent")
 	}
 	if c.Window != (FailureWindow{}) {
 		if err := c.Window.validate(); err != nil {
@@ -213,6 +221,10 @@ func (m *managerState) finishService(l lease, policy string, result outcome, now
 	capDelay := time.Duration(c.MaxCooldownMS) * time.Millisecond
 	s.backoff = min(capDelay, max(time.Duration(c.CooldownMS)*time.Millisecond, 2*s.backoff))
 	delay := s.backoff
+	if c.JitterPercent > 0 {
+		// Jitter the scheduled delay, never the next exponential step.
+		delay -= time.Duration(rand.Int64N(int64(delay)*int64(c.JitterPercent)/100 + 1))
+	}
 	if failed {
 		delay = min(capDelay, max(delay, result.delay))
 	}
