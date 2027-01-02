@@ -16,7 +16,8 @@ import (
 // HTTP 408, 429, 503 and 504, connect and response timeouts, and successes
 // slower than TargetLatencyMS reduce the limit by DecreasePercent, rounding
 // the result down. The first reduction discards feedback from other attempts
-// already running. All other outcomes are neutral.
+// already running. All other outcomes are neutral. [AIMDRecoveryConfig]
+// can temporarily lower the success threshold after a reduction.
 type AIMDConfig struct {
 	Enabled bool `json:"enabled"`
 	// MinLimit is the floor, from 1 (default) through Config.Parallel.
@@ -61,7 +62,7 @@ func (a *AIMDConfig) validate(maxLimit int) error {
 
 // Apply feedback before releasing the slot. A fast success must never
 // mask overload reported shortly afterwards by a slower attempt.
-func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
+func (s *managerState) observe(l lease, reason string, elapsed time.Duration, now time.Time) {
 	a, d := s.aimd, l.dest
 	if !a.Enabled || d.epoch != l.limitEpoch {
 		return
@@ -74,10 +75,17 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
 		if d.limit == s.parallel {
 			return
 		}
+		threshold := a.SuccessThreshold
+		if s.recovery.Enabled {
+			threshold = d.recovery.threshold(d.limit, threshold, s.recovery.SuccessThreshold, now)
+		}
 		d.successes++
-		if d.successes >= a.SuccessThreshold {
+		if d.successes >= threshold {
 			d.successes = 0
 			d.limit++
+			if s.recovery.Enabled {
+				d.recovery.increased(d.limit)
+			}
 			s.increases++
 			// Reserve the new slot for a waiter before unlocking.
 			s.admit(d)
@@ -89,6 +97,9 @@ func (s *managerState) observe(l lease, reason string, elapsed time.Duration) {
 	}
 	previous := d.limit
 	d.limit = max(a.MinLimit, d.limit*(100-a.DecreasePercent)/100)
+	if s.recovery.Enabled {
+		d.recovery.overload(previous, d.limit, now, s.recovery.CooldownMS)
+	}
 	if d.limit < previous {
 		s.decreases++
 	}

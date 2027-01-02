@@ -93,6 +93,7 @@ jobs:
           go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=5s -parallel=2 ./egress
           go test -run='^$' -fuzz='^FuzzRelativeBudgets$' -fuzztime=5s -parallel=2 ./egress
           go test -run='^$' -fuzz='^FuzzAIMD$' -fuzztime=5s -parallel=2 ./egress
+          go test -run='^$' -fuzz='^FuzzAIMDRecovery$' -fuzztime=5s -parallel=2 ./egress
           go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=5s -parallel=2 ./egress
           (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=5s -parallel=2 .)
       - name: Benchmark the current checkout and report allocations

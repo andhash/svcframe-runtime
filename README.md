@@ -17,7 +17,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.5.1
+go get github.com/andhash/svcframe-runtime@v0.6.0
 ```
 
 | Import path | Go package | Use for |
@@ -103,6 +103,13 @@ to enable [adaptive concurrency](docs/egress.md#adaptive-concurrency).
 By default a `429` halves the limit for that host and port. Every ten
 successful attempts restore one slot up to `max_parallel_per_host`.
 Existing configurations keep fixed limits and Go struct literals work unchanged.
+
+In v0.6.0, add `"aimd_recovery": {"enabled": true}` alongside `aimd`
+to [recover faster after overload](docs/egress.md#faster-aimd-recovery).
+With the defaults, a limit that fell from 16 to 1 regains a slot every
+two successes up to 8, then every ten up to 16. A new overload during
+recovery immediately cuts the limit and suspends the faster pace for
+one second. Leave this option out to keep the original AIMD behavior.
 
 ## Hedge a slow read
 
@@ -225,6 +232,7 @@ go test -run='^$' -fuzz='^FuzzDecodeJSON$' -fuzztime=30s .
 go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzRelativeBudgets$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzAIMD$' -fuzztime=30s ./egress
+go test -run='^$' -fuzz='^FuzzAIMDRecovery$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=30s ./egress
 (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=30s .)
 ```

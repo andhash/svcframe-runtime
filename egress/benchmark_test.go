@@ -20,6 +20,27 @@ func BenchmarkManagerRunAIMD(b *testing.B) {
 	benchmarkRun(b, m)
 }
 
+// Repeat an outage and a full recovery without I/O or wall-clock sleeps.
+func BenchmarkAIMDRecovery(b *testing.B) {
+	s := managerState{parallel: 16, aimd: AIMDConfig{Enabled: true, MinLimit: 1, DecreasePercent: 50, SuccessThreshold: 10},
+		recovery: AIMDRecoveryConfig{Enabled: true, SuccessThreshold: 2, CooldownMS: 1000}}
+	d := destination{limit: 16}
+	now := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		for range 4 {
+			s.observe(lease{dest: &d, limitEpoch: d.epoch}, "http_503", 0, now)
+		}
+		// 7 fast increments and 8 ordinary increments.
+		for range 94 {
+			s.observe(lease{dest: &d, limitEpoch: d.epoch}, "", 0, now)
+		}
+		if d.limit != 16 {
+			b.Fatal(d.limit)
+		}
+	}
+}
+
 func BenchmarkManagerRunRelativeBudgets(b *testing.B) {
 	m := fixture(b)
 	setBudgets(b, m, RelativeBudgets{Retry: &RelativeBudget{Percent: 10}, Hedge: &RelativeBudget{Percent: 5}})

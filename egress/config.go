@@ -2,7 +2,8 @@
 
 // Package egress manages source address selection, deadlines, retries and
 // circuit breakers for outbound HTTP requests. [AIMDConfig] optionally
-// adjusts concurrency per destination. [AdmissionConfig] can limit
+// adjusts concurrency per destination. [AIMDRecoveryConfig] optionally
+// speeds up recovery after overload. [AdmissionConfig] can limit
 // waiting, shed excess load and expire idle destinations.
 //
 // Use [Open] to create a manager and [Manager.Apply] to install policies.
@@ -93,8 +94,8 @@ type Settings struct {
 }
 
 // Configuration extends [Settings] with optional adaptive concurrency.
-// Zero AIMD keeps fixed limits. [Manager.RelativeBudgets] and
-// [Manager.Admission] expose additional optional settings.
+// Zero AIMD keeps fixed limits. [Manager.RelativeBudgets],
+// [Manager.Admission] and [Manager.AIMDRecovery] expose additional settings.
 type Configuration struct {
 	Settings
 	AIMD AIMDConfig `json:"aimd,omitzero"`
@@ -103,8 +104,9 @@ type Configuration struct {
 // Embedding preserves the v0.4.0 public struct and its positional literals.
 type configFile struct {
 	Configuration
-	RelativeBudgets RelativeBudgets `json:"relative_budgets,omitzero"`
-	Admission       AdmissionConfig `json:"admission,omitzero"`
+	RelativeBudgets RelativeBudgets    `json:"relative_budgets,omitzero"`
+	Admission       AdmissionConfig    `json:"admission,omitzero"`
+	AIMDRecovery    AIMDRecoveryConfig `json:"aimd_recovery,omitzero"`
 }
 
 func (s *configFile) validate(local []string) error {
@@ -125,7 +127,10 @@ func (s *configFile) validate(local []string) error {
 	if err := s.RelativeBudgets.validate(); err != nil {
 		return err
 	}
-	return s.Admission.validate()
+	if err := s.Admission.validate(); err != nil {
+		return err
+	}
+	return s.AIMDRecovery.validate()
 }
 
 // LocalIPs enumerates assignable unicast addresses in this service's namespace.
@@ -246,7 +251,8 @@ var ErrInUse = errors.New("policy still in use")
 var ErrPolicy = errors.New("network policy unavailable")
 
 // Open loads JSON [Configuration] with optional relative_budgets
-// ([RelativeBudgets]) and admission ([AdmissionConfig]) from path.
+// ([RelativeBudgets]), admission ([AdmissionConfig]) and aimd_recovery
+// ([AIMDRecoveryConfig]) from path.
 // [Settings] and [Config] files also work.
 // A missing file starts with an empty, disabled configuration. An empty
 // path keeps settings in memory.
@@ -321,7 +327,7 @@ func (m *Manager) Settings() (revision string, settings Settings) {
 }
 
 // Configuration returns the revision, base settings, windows and AIMD.
-// [Manager.ApplyConfiguration] preserves relative budgets and admission settings.
+// [Manager.ApplyConfiguration] preserves recovery, budgets and admission settings.
 func (m *Manager) Configuration() (revision string, config Configuration) {
 	g := m.current.Load()
 	c := g.cfg.Configuration
@@ -365,7 +371,7 @@ func (m *Manager) ApplySettings(rev string, input Settings) error {
 }
 
 // ApplyConfiguration replaces the base settings, windows and AIMD atomically
-// while preserving relative budgets and admission settings.
+// while preserving recovery, relative budgets and admission settings.
 func (m *Manager) ApplyConfiguration(rev string, input Configuration) error {
 	return m.apply(rev, func(c *configFile) { c.Configuration = input })
 }

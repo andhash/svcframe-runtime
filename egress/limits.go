@@ -16,6 +16,7 @@ type destination struct {
 	idleSince time.Time
 	limit     int
 	successes int
+	recovery  recoveryState
 	epoch     uint64
 	inFlight  int
 	waiters   list.List // FIFO of chan struct{}
@@ -178,7 +179,7 @@ func (b *bucket) resize(now time.Time, oldRate, newRate int) {
 
 func (s *managerState) setLimits(c configFile) {
 	s.setAdmission(c.Admission)
-	changed := c.Parallel != s.parallel || c.AIMD != s.aimd
+	changed := c.Parallel != s.parallel || c.AIMD != s.aimd || c.AIMDRecovery != s.recovery
 	if c.RetryPerMinute == s.rate && !changed &&
 		s.relative.Retry.equal(c.RelativeBudgets.Retry) && s.relative.Hedge.equal(c.RelativeBudgets.Hedge) {
 		return
@@ -199,12 +200,14 @@ func (s *managerState) setLimits(c configFile) {
 			}
 			d.epoch++
 			d.successes = 0
+			d.recovery = recoveryState{}
 			s.admit(d)
 		}
 	}
 	s.rate = c.RetryPerMinute
 	s.parallel = c.Parallel
 	s.aimd = c.AIMD
+	s.recovery = c.AIMDRecovery
 }
 
 // The caller holds mu.

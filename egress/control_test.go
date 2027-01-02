@@ -44,8 +44,9 @@ func TestLocalControlContract(t *testing.T) {
 	defer client.CloseIdleConnections()
 	type config struct {
 		egress.Configuration
-		Budgets   egress.RelativeBudgets `json:"relative_budgets"`
-		Admission egress.AdmissionConfig `json:"admission"`
+		Budgets   egress.RelativeBudgets    `json:"relative_budgets"`
+		Admission egress.AdmissionConfig    `json:"admission"`
+		Recovery  egress.AIMDRecoveryConfig `json:"aimd_recovery"`
 	}
 	var settings config
 	var limits []egress.AdaptiveLimit
@@ -202,7 +203,36 @@ func TestLocalControlContract(t *testing.T) {
 	if settings.Admission != (egress.AdmissionConfig{ShedWhenBusy: true}) {
 		t.Fatal("admission replacement", settings)
 	}
-	if put(`,"admission":{}`, 200) != before || admissionStats != nil {
+	rev = put(`,"admission":{}`, 200)
+	if rev != before || admissionStats != nil {
 		t.Fatal("admission reset changed legacy contract")
+	}
+
+	// The option can be staged before AIMD is enabled. Older controllers
+	// must not erase the rule by omitting it from a full PUT.
+	put(`,"aimd_recovery":{"enabled":true,"cooldown_ms":-1}`, 400)
+	put(`,"aimd_recovery":{"unknown":true}`, 400)
+	rev = put(`,"aimd_recovery":{"enabled":true,"cooldown_ms":350}`, 200)
+	recovery := egress.AIMDRecoveryConfig{Enabled: true, SuccessThreshold: 2, CooldownMS: 350}
+	if rev == before || call("GET", "", 200) != rev || settings.Recovery != recovery || settings.AIMD.Enabled || limits != nil {
+		t.Fatal("staged recovery", settings, limits)
+	}
+	if put("", 200) != rev || settings.Recovery != recovery {
+		t.Fatal("legacy PUT dropped recovery")
+	}
+	rev = put(`,"aimd":{"enabled":true}`, 200)
+	if settings.Recovery != recovery || !settings.AIMD.Enabled {
+		t.Fatal(settings)
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, rule := saved.AIMDRecovery(); got != rev || rule != recovery || len(saved.AdaptiveLimits()) != 0 {
+		t.Fatal("restart", got, rule)
+	}
+	rev = put(`,"aimd":{},"aimd_recovery":{}`, 200)
+	if rev != before || settings.Recovery != (egress.AIMDRecoveryConfig{}) || settings.AIMD.Enabled {
+		t.Fatal("recovery reset changed legacy contract", settings)
 	}
 }

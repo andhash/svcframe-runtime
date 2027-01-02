@@ -107,6 +107,15 @@ saved files. While enabled, responses include read-only `admission_stats`
 with live `destinations` and `waiting` counts and cumulative `rejected`,
 `timed_out` and `evicted` counts. These do not enter the revision.
 
+From v0.6.0, `config.aimd_recovery` optionally enables
+[faster recovery](egress.md#faster-aimd-recovery). Include `"aimd":{"enabled":true}`
+and `"aimd_recovery":{"enabled":true}` in the same full PUT to turn on
+both defaults atomically. Omission preserves each rule independently.
+Supplying an object replaces the corresponding rule. A recovery rule
+remains configured while AIMD is disabled. Send `"aimd_recovery":{}`
+to clear it and omit it from the saved file and GET response. The
+normalized rule enters the revision. Live credit and cooldown do not.
+
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
 | `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
@@ -129,7 +138,8 @@ with live `destinations` and `waiting` counts and cumulative `rejected`,
   Use `m.Settings()` and `m.ApplySettings(rev, settings)` to edit windows.
   Both APIs preserve AIMD. Use `m.Configuration()` and
   `m.ApplyConfiguration(rev, config)` to edit AIMD. All three APIs preserve
-  relative budgets. Edit those with `m.RelativeBudgets()` and
+  recovery settings and relative budgets. Use `m.AIMDRecovery()` and
+  `m.ApplyAIMDRecovery(rev, recovery)` for recovery. Edit budgets with `m.RelativeBudgets()` and
   `m.ApplyRelativeBudgets(rev, rules)`. For a changed
   file-backed config, it writes and syncs a temporary file before renaming
   it into place and publishing the change. The file stores only settings
@@ -194,9 +204,9 @@ pools. They share the following state with new operations.
 - **Admission** changes affect new attempts. Existing waiters keep their
   deadlines and position. Lowering a queue limit can temporarily leave
   more waiters than the new cap. Expiration never removes an active operation.
-- **AIMD** retains the learned limit and success count on unrelated edits.
-  Changing the rule or ceiling clamps the current limit to the new bounds,
-  clears partial success counts and ignores feedback from attempts already
+- **AIMD** retains the learned limit, success count and recovery state on
+  unrelated edits. Changing either AIMD rule or the ceiling clamps the
+  current limit, resets credit and recovery state and ignores feedback from attempts already
   running. Disabling AIMD restores the fixed ceiling immediately. A restart
   starts each destination at the configured ceiling.
 - **Retry budgets** and `suppressed_retries` survive updates. Changing

@@ -495,6 +495,76 @@ changes affect the revision. To restore fixed limits, apply a fresh snapshot
 with `c.AIMD = egress.AIMDConfig{}`. Before downgrading to v0.2.x or earlier,
 ensure the saved file omits `aimd` so the older strict JSON decoder accepts it.
 
+## Faster AIMD recovery
+
+From v0.6.0, `aimd_recovery` can shorten the initial climb after a
+destination loses capacity. Use this when the queue can time out before
+ordinary AIMD has reopened enough slots. Keep the ordinary threshold
+for the final approach to the old limit.
+
+```json
+{
+  "enabled": true,
+  "policies": {"catalog": {"mode": "system"}},
+  "max_parallel_per_host": 16,
+  "aimd": {"enabled": true},
+  "aimd_recovery": {"enabled": true, "success_threshold": 2, "cooldown_ms": 1000}
+}
+```
+
+| Field under `aimd_recovery` | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Enable the faster phase when AIMD is active |
+| `success_threshold` | 2 | Successful attempts per extra slot in the faster phase, 1–10000. The smaller of this and the ordinary threshold applies |
+| `cooldown_ms` | 1000 | Use ordinary growth for this long after a relapse, 1–120000 ms |
+
+Zero selects the numeric default. An enabled recovery rule can be saved
+while AIMD is off. It has no effect on a fixed concurrency limit.
+
+**How the limit changes.** Suppose a series of `503` responses drives the
+limit from 16 to 8, 4, 2 and 1. The manager remembers 16 across these
+reductions. The faster phase ends at the midpoint of 1 and 16 rounded
+down to 8. Fourteen successful attempts restore seven slots. The next 80
+restore the last eight at the ordinary threshold. A single drop from 16
+to 8 instead allows faster growth up to 12. One lost slot always uses
+ordinary growth. No new request is sent to probe capacity.
+
+**If overload returns.** Any successful attempt below the remembered
+limit counts as progress, even before a slot is added. An overload signal
+after progress applies the usual multiplicative decrease and clears
+partial credit immediately. Further overload during cooldown restarts
+the interval, including at the floor. Successes still count toward
+ordinary growth. At expiry the next success uses the faster threshold
+only below the new midpoint. The success count carries over, and each
+success adds at most one slot. Overload without intervening success on
+the initial descent does not start a cooldown. Neutral outcomes and late
+feedback from before a reduction cannot start or extend it.
+
+Reaching the remembered limit ends that recovery episode. Any active
+cooldown is still honored. Each destination has independent state.
+Admission, deadlines, retry and hedge budgets, and breaker rules keep
+their existing behavior. Use `AdaptiveLimits` and the existing AIMD
+adjustment and queue metrics to watch for overload during recovery.
+
+To change only this rule on a running manager with AIMD enabled, use
+the revision returned by `AIMDRecovery`.
+
+```go
+rev, recovery := m.AIMDRecovery()
+recovery.Enabled = true
+if err := m.ApplyAIMDRecovery(rev, recovery); err != nil {
+    return err
+}
+```
+
+An actual edit to AIMD, recovery or the ceiling resets partial credit
+and recovery history. Learned limits stay within the new bounds.
+Unrelated edits preserve the recovery episode. A restart or idle
+eviction discards it. See the [control contract](control.md#wire-contract)
+for atomic updates to both rules. To return to ordinary AIMD, apply
+`egress.AIMDRecoveryConfig{}` or send `"aimd_recovery": {}` in a full
+PUT. Clear the field before rolling a saved file back to v0.5.x.
+
 ## Sliding failure windows
 
 The default breaker uses `failure_threshold`. To catch intermittent

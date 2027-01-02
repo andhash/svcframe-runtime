@@ -79,6 +79,7 @@ type managerState struct {
 	nextExpiry              time.Time
 	parallel                int
 	aimd                    AIMDConfig
+	recovery                AIMDRecoveryConfig
 	rate                    int
 	budget                  bucket
 	relative                RelativeBudgets
@@ -233,7 +234,7 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 		}
 		return
 	}
-	g.observe(l, result.reason, elapsed)
+	g.observe(l, result.reason, elapsed, completed)
 	r.samples[r.Attempts%128] = max(int64(1), now.Sub(started).Milliseconds())
 	r.Attempts++
 	r.LastAt = now
