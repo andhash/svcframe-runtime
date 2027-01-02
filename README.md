@@ -17,7 +17,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.7.0
+go get github.com/andhash/svcframe-runtime@v0.7.1
 ```
 
 | Import path | Go package | Use for |
@@ -106,6 +106,8 @@ one second a single live request can probe recovery. The existing route
 breaker continues to track network failures independently.
 For periodic outages, `"jitter_percent": 50` inside `service_breaker`
 spreads probes over the second half of each pause.
+From v0.7.1, opening the circuit also interrupts slot waits and retry
+delays that started before a live update to the service breaker.
 
 Add `"aimd": {"enabled": true}` to the egress configuration
 to enable [adaptive concurrency](docs/egress.md#adaptive-concurrency).

@@ -218,7 +218,7 @@ func FuzzServiceBreaker(f *testing.F) {
 				state = "half_open"
 				probes++
 			}
-			l := lease{dest: &d, service: s.signal(), serviceProbe: s.reserve()}
+			l := lease{dest: &d, serviceEpoch: d.serviceEpoch, serviceProbe: s.reserve()}
 			var result outcome
 			switch v % 6 {
 			case 0:

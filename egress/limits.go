@@ -11,18 +11,20 @@ import (
 // The manager's mutex protects each destination. A queued attempt owns
 // a slot as soon as its ready channel is closed, even before it resumes.
 type destination struct {
-	service   *serviceState
-	host      string
-	users     int // entire operations, including retry delays and concurrent copies
-	idleSince time.Time
-	limit     int
-	successes int
-	recovery  recoveryState
-	epoch     uint64
-	inFlight  int
-	waiters   list.List // FIFO of chan struct{}
-	budget    bucket
-	credit    relativeCredit
+	service      *serviceState
+	serviceEpoch uint64        // invalidates old attempts on a rule change or trip
+	serviceTrip  chan struct{} // wakes waiters on a trip only
+	host         string
+	users        int // entire operations, including retry delays and concurrent copies
+	idleSince    time.Time
+	limit        int
+	successes    int
+	recovery     recoveryState
+	epoch        uint64
+	inFlight     int
+	waiters      list.List // FIFO of chan struct{}
+	budget       bucket
+	credit       relativeCredit
 }
 
 func (s *managerState) admit(d *destination) {
@@ -49,7 +51,6 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 		s.mu.Unlock()
 		return primary, ErrServiceOpen
 	}
-	stop := d.service.signal()
 	// Decide when to charge the retry under the same settings that
 	// govern queue admission, even during a live configuration change.
 	kind := primary
@@ -73,6 +74,10 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 		}
 		waiter = d.waiters.PushBack(make(chan struct{}))
 		s.admissionStats.Waiting++
+	}
+	var stop <-chan struct{}
+	if waiter != nil || (slots != nil && !a.ShedWhenBusy) {
+		stop = d.tripSignal()
 	}
 	s.mu.Unlock()
 	return kind, s.waitForSlots(ctx, d, slots, a, waiter, stop, retry)
@@ -207,6 +212,7 @@ func (s *managerState) setLimits(c configFile) {
 	if c.ServiceBreaker != s.serviceBreaker {
 		s.serviceBreaker = c.ServiceBreaker
 		for _, d := range s.hosts {
+			d.serviceEpoch++
 			d.service = newService(d.host, c.ServiceBreaker.Enabled)
 		}
 	}

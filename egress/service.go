@@ -83,7 +83,8 @@ func (m *Manager) ServiceBreaker() (revision string, config ServiceBreakerConfig
 }
 
 // ApplyServiceBreaker replaces the HTTP circuit settings. A change to the
-// rule resets service circuits only. Unrelated updates preserve their state.
+// rule resets service circuits only. Existing slot and retry waits remain
+// interruptible by the next opening. Unrelated updates preserve circuit state.
 // Pass ServiceBreakerConfig{} to disable the feature.
 func (m *Manager) ApplyServiceBreaker(rev string, input ServiceBreakerConfig) error {
 	return m.apply(rev, func(c *configFile) { c.ServiceBreaker = input })
@@ -126,12 +127,9 @@ func (s *managerState) serviceCircuits() []ServiceCircuit {
 	return out
 }
 
-// All fields are protected by managerState.mu. Closing the channel wakes
-// slot waiters and retry sleeps. Its identity also isolates late completions
-// from a previous outage or rule, without retaining old destination maps.
+// All fields are protected by managerState.mu.
 type serviceState struct {
 	ServiceCircuit
-	stop                 chan struct{}
 	failures, recoveries int
 	backoff              time.Duration
 	opened               time.Time
@@ -142,14 +140,17 @@ func newService(host string, enabled bool) *serviceState {
 	if !enabled {
 		return nil
 	}
-	return &serviceState{ServiceCircuit: ServiceCircuit{Host: host, State: "closed"}, stop: make(chan struct{})}
+	return &serviceState{ServiceCircuit: ServiceCircuit{Host: host, State: "closed"}}
 }
 
-func (s *serviceState) signal() <-chan struct{} {
-	if s == nil {
-		return nil
+// Waits belong to the destination, even when the circuit is disabled at
+// admission. Keep one signal across rule replacements. Allocate it only
+// when an operation may wait. The caller holds managerState.mu.
+func (d *destination) tripSignal() <-chan struct{} {
+	if d.serviceTrip == nil {
+		d.serviceTrip = make(chan struct{})
 	}
-	return s.stop
+	return d.serviceTrip
 }
 
 func (s *serviceState) blocked(retry bool) bool {
@@ -169,7 +170,7 @@ func (s *serviceState) reserve() bool {
 // Complete the HTTP circuit separately from both AIMD and the route epoch.
 func (m *managerState) finishService(l lease, policy string, result outcome, now time.Time) {
 	s := l.dest.service
-	if s == nil || l.service != s.stop {
+	if s == nil || l.serviceEpoch != l.dest.serviceEpoch {
 		return
 	}
 	s.Probing = false
@@ -229,7 +230,11 @@ func (m *managerState) finishService(l lease, policy string, result outcome, now
 		delay = min(capDelay, max(delay, result.delay))
 	}
 	s.Until = now.Add(delay).UTC()
-	close(s.stop)
-	s.stop = make(chan struct{})
+	d := l.dest
+	d.serviceEpoch++
+	if d.serviceTrip != nil {
+		close(d.serviceTrip)
+		d.serviceTrip = nil
+	}
 	m.record(Event{At: now.UTC(), Host: s.Host, Policy: policy, Reason: "service_open"})
 }

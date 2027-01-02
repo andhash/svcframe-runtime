@@ -688,6 +688,13 @@ receives its result. A fresh sample starts after recovery.
    the triggering error can extend the pause up to `max_cooldown_ms`.
    Short pauses detect recovery sooner at the cost of more probes.
 
+From v0.7.1, pending waits follow the destination across live changes to
+`service_breaker`. Replacing, enabling or disabling the rule alone leaves
+waiters in place. The next opening interrupts the destination FIFO,
+`Options.Slots` waits and retry delays (including `Retry-After`), even
+for calls that started while the breaker was disabled. Results of attempts
+already running under a replaced rule cannot trip the new circuit.
+
 When outages recur at regular intervals, a fixed schedule can keep probes
 in the unavailable phase. Set `"jitter_percent":50` to spread probes.
 A nominal pause of 1 s then lasts between 500 ms and 1 s. Each draw is

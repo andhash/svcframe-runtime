@@ -61,7 +61,7 @@ func (a *attempt) tryHedge(ctx context.Context, name string, first lease, slots 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ctx.Err() != nil || a.completed.Load() || a.waiting.Load() ||
-		first.service != d.service.signal() || d.service.blocked(true) ||
+		first.serviceEpoch != d.serviceEpoch || d.service.blocked(true) ||
 		d.inFlight >= d.limit || d.waiters.Len() > 0 || first.route.State != "closed" || first.route.epoch != first.epoch {
 		return lease{}
 	}

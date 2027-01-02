@@ -185,7 +185,7 @@ type lease struct {
 	probe                       bool
 	dest                        *destination
 	limitEpoch                  uint64
-	service                     <-chan struct{}
+	serviceEpoch                uint64
 	serviceProbe, serviceDenied bool
 }
 
@@ -230,7 +230,7 @@ func (g *generation) reserve(d *destination, host, addr string) lease {
 	return lease{
 		route: r, epoch: r.epoch, probe: r.probing,
 		dest: d, limitEpoch: d.epoch,
-		service: d.service.signal(), serviceProbe: d.service.reserve(),
+		serviceEpoch: d.serviceEpoch, serviceProbe: d.service.reserve(),
 	}
 }
 
@@ -241,7 +241,7 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 	completed := time.Now()
 	now := completed.UTC()
 	r := l.route
-	if l.service != nil {
+	if l.dest.service != nil {
 		g.finishService(l, policy, result, completed)
 	}
 	if result.reason == "canceled" {

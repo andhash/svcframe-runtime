@@ -160,11 +160,14 @@ func (s *managerState) allowRetryWait(d *destination) (<-chan struct{}, bool) {
 	if d.service.blocked(true) {
 		return nil, false
 	}
-	stop := d.service.signal()
 	if s.relative.Retry == nil {
-		return stop, s.checkFixed(d)
+		if !s.checkFixed(d) {
+			return nil, false
+		}
+	} else if !s.checkRelative(s.credit.retry, d.credit.retry) {
+		return nil, false
 	}
-	return stop, s.checkRelative(s.credit.retry, d.credit.retry)
+	return d.tripSignal(), true
 }
 
 // Preserve the legacy fixed charge before queueing unless admission

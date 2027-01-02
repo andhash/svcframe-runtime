@@ -122,6 +122,9 @@ Omission preserves the rule. Supply an object to replace it or `{}` to
 disable it. `m.ServiceBreaker()` and `m.ApplyServiceBreaker(rev, rule)`
 use the same revision. Changing the normalized rule resets HTTP circuits.
 Other updates preserve HTTP health, cooldowns and running probes.
+As of v0.7.1, changing the rule leaves existing waits in place.
+If the updated circuit opens, it interrupts FIFO and application slot
+waits, retry backoff and `Retry-After` for that destination.
 The read-only `service_circuits` array reports `host`, `state`, `retry_at`
 when applicable, `probing`, `openings`, `probes`, `rejected`, `failures`
 and `last_failure_status` when present. It is omitted when empty.

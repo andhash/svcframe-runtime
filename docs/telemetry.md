@@ -9,7 +9,7 @@ first available in a stable core release in v0.5.1. The root module and
 in your application, run the following command.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.7.0 github.com/andhash/svcframe-runtime/telemetry@v0.2.0
+go get github.com/andhash/svcframe-runtime@v0.7.1 github.com/andhash/svcframe-runtime/telemetry@v0.2.0
 ```
 
 After importing the packages you use, run `go mod tidy` to record their
