@@ -1,5 +1,5 @@
-github.com/andhash/svcframe-runtime v0.5.1-0.20261230141021-b63eebd77c98 h1:5eYxJcu5C5NAOO4jPo3Ru81jy9Mf3JkkEhc4cFOggas=
-github.com/andhash/svcframe-runtime v0.5.1-0.20261230141021-b63eebd77c98/go.mod h1:RAksu4AgBOQ+E63EkOsFr9mxIwaDYrLfKg6NSGRdxKg=
+github.com/andhash/svcframe-runtime v0.7.2-0.20270102185412-6d15a2f11fc9 h1:8lSBes6HQjsmPQTsK9X1zj1dcLishEknJJJ5vlj+tJY=
+github.com/andhash/svcframe-runtime v0.7.2-0.20270102185412-6d15a2f11fc9/go.mod h1:RAksu4AgBOQ+E63EkOsFr9mxIwaDYrLfKg6NSGRdxKg=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

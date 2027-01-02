@@ -62,6 +62,15 @@ func run(ctx context.Context) error {
 	if err := m.ApplyConfiguration(rev, cfg); err != nil {
 		return err
 	}
+	// Count the first 503 while keeping the circuit closed for the retry.
+	rev, _ = m.ServiceBreaker()
+	if err := m.ApplyServiceBreaker(rev, egress.ServiceBreakerConfig{Enabled: true, FailureThreshold: 2}); err != nil {
+		return err
+	}
+	rev, _ = m.AIMDRecovery()
+	if err := m.ApplyAIMDRecovery(rev, egress.AIMDRecoveryConfig{Enabled: true, SuccessThreshold: 1}); err != nil {
+		return err
+	}
 	rev, admission := m.Admission()
 	admission.MaxQueuedPerHost = 16
 	admission.MaxQueueWaitMS = 250

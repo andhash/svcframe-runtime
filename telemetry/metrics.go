@@ -5,6 +5,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/andhash/svcframe-runtime/egress"
 	"go.opentelemetry.io/otel/attribute"
@@ -73,11 +74,12 @@ func newBudgetLabels(kind string) budgetLabels {
 	return budgetLabels{label("kind", kind), mode("fixed"), mode("relative")}
 }
 
-// ObserveEgress registers one callback for a manager's route counts, AIMD
-// limits and adjustments, hedges, retry and hedge budgets, queue, load
-// shedding and idle expiry. Each collection reads [egress.Manager.Metrics]
-// once, including operations outside [Instrumentation.Run]. No destination,
-// policy or address becomes a metric attribute.
+// ObserveEgress exports route and service circuits, recovery probes, AIMD,
+// hedging, budgets, queueing, load shedding and idle expiry. Each collection
+// reads [egress.Manager.MetricsWithRecovery] once, including operations outside
+// [Instrumentation.Run]. No destination, policy or address becomes an attribute.
+// The queue wait histogram records actual waits while registered. Unregister
+// stops new recordings. The provider may retain previous histogram samples.
 //
 // Register once per meter and call Unregister before replacing the manager.
 // Fixed retry and hedge budgets report the same shared balance.
@@ -86,6 +88,7 @@ func (i *Instrumentation) ObserveEgress(manager *egress.Manager) (metric.Registr
 		return nil, errors.New("telemetry: nil egress manager")
 	}
 	g := metricGroup{meter: i.meter}
+	observeRecovery := g.recovery()
 	routes := g.gauge("routes", "Current outbound routes by circuit breaker state.")
 	suppressed := g.counter("suppressed_retries", "Retries and hedges denied by the manager or destination budget.")
 	destinations := g.gauge("destinations", "Destinations retained by the manager.")
@@ -116,6 +119,14 @@ func (i *Instrumentation) ObserveEgress(manager *egress.Manager) (metric.Registr
 		return nil, g.err
 	}
 
+	waitDuration, err := i.meter.Float64Histogram(egressPrefix+"queue.wait_duration",
+		metric.WithDescription("Combined destination and application slot wait per blocked attempt."),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120))
+	if err != nil {
+		return nil, err
+	}
+
 	closed, open, halfOpen := label("state", "closed"), label("state", "open"), label("state", "half_open")
 	minimum, maximum, sum := label("stat", "min"), label("stat", "max"), label("stat", "sum")
 	increase, decrease := label("direction", "increase"), label("direction", "decrease")
@@ -136,11 +147,12 @@ func (i *Instrumentation) ObserveEgress(manager *egress.Manager) (metric.Registr
 		o.ObserveInt64(capacity, int64(b.Capacity), attrs)
 		o.ObserveInt64(exhausted, int64(b.ExhaustedDestinations), attrs)
 	}
-	return i.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+	reg, err := i.meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		v := manager.Metrics()
+		v := manager.MetricsWithRecovery()
+		observeRecovery(o, &v)
 		o.ObserveInt64(routes, int64(v.Closed), closed)
 		o.ObserveInt64(routes, int64(v.Open), open)
 		o.ObserveInt64(routes, int64(v.HalfOpen), halfOpen)
@@ -173,4 +185,26 @@ func (i *Instrumentation) ObserveEgress(manager *egress.Manager) (metric.Registr
 		o.ObserveInt64(evictions, int64(v.Load.Evicted))
 		return nil
 	}, g.all...)
+	if err != nil {
+		return nil, err
+	}
+	// Record once at admission, independent of the number of readers.
+	stop := manager.ObserveQueueWait(func(ctx context.Context, d time.Duration, err error) {
+		result := "acquired"
+		if err != nil {
+			result = classify(err)
+		}
+		waitDuration.Record(ctx, d.Seconds(), metric.WithAttributes(attribute.String("outcome", result)))
+	})
+	return &egressRegistration{Registration: reg, stop: stop}, nil
+}
+
+type egressRegistration struct {
+	metric.Registration
+	stop func()
+}
+
+func (r *egressRegistration) Unregister() error {
+	r.stop()
+	return r.Registration.Unregister()
 }

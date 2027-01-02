@@ -3,7 +3,7 @@ module github.com/andhash/svcframe-runtime/telemetry
 go 1.26.0
 
 require (
-	github.com/andhash/svcframe-runtime v0.5.1-0.20261230141021-b63eebd77c98
+	github.com/andhash/svcframe-runtime v0.7.2-0.20270102185412-6d15a2f11fc9
 	github.com/felixge/httpsnoop v1.1.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.48.0

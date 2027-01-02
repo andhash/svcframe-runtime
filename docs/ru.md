@@ -436,19 +436,25 @@ curl -fsS -H 'Authorization: Bearer reader' http://127.0.0.1:18081/metrics
 серверу. В терминале сервиса появятся четыре спана одной трассы. Счётчик
 `svcframe_egress_attempts_total` покажет одну неудачную попытку и один
 успешный повтор. Для своего сервиса установите отдельный модуль командой
-`go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0` и подключите
+`go get github.com/andhash/svcframe-runtime/telemetry@v0.3.0` и подключите
 провайдеры по [руководству](telemetry.md).
 
 Вызовите `reg, err := inst.ObserveEgress(manager)` один раз на провайдер.
 После проверки ошибки запланируйте `defer reg.Unregister()`. Сбор охватывает
 также прямые вызовы `manager.Run` и `egress.RunHedged`. Начиная с v0.5.1
 метод [`manager.Metrics()`](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.Metrics)
-возвращает сводку без внешних зависимостей. Если ядро нужно оставить
-на v0.5.0, используйте telemetry v0.1.0.
+возвращает сводку без внешних зависимостей. Для telemetry v0.3.0 Go
+автоматически выберет [ревизию ядра после v0.7.1](https://github.com/andhash/svcframe-runtime/commit/6d15a2f11fc986698ef4f534f43885881cb59cec)
+с методами `MetricsWithRecovery()` и `ObserveQueueWait`. Если ядро должно
+остаться на v0.7.1, используйте telemetry v0.2.0.
 
 В [таблице метрик](telemetry.md#manager-metrics) приведены имена для обоих
 экспортёров. В Prometheus ищите их по префиксу `svcframe_egress_`.
 
+- `service_breaker_circuits` показывает число HTTP-контуров в каждом состоянии. Счётчики `service_breaker_openings_total`, `service_breaker_rejected_total` и `service_breaker_recoveries_total` сохраняются при смене правил и удалении направлений по TTL.
+- `probes_in_flight` и `probes_completed_total` разделяют пробы маршрута и HTTP-сервиса по метке `scope`. Успешная проба может быть одной из нескольких, необходимых для закрытия контура.
+- `aimd_recovery_accelerating` показывает число направлений с ускоренным ростом лимита, `aimd_recovery_cooling_down` — с активной защитой от повторной перегрузки.
+- `queue_wait_duration_seconds` измеряет фактическое ожидание обоих слотов одной попытки. Мгновенный допуск, отказ без ожидания, пауза перед повтором и работа обработчика в гистограмму не попадают.
 - `aimd_limit` и `aimd_adjustments_total` показывают текущие лимиты и их изменения.
 - `hedges_started_total` и `hedges_won_total` учитывают запущенные и выигравшие дополнительные попытки.
 - `budget_available`, `budget_spent_total` и `budget_denied_total` разделяют повторы и hedging по метке `kind`. При двух фиксированных бюджетах остаток общий, берите значение одного из них.

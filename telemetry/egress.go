@@ -84,6 +84,8 @@ func classify(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case errors.Is(err, egress.ErrServiceOpen):
+		return "service_open"
 	case errors.Is(err, egress.ErrOpen):
 		return "open"
 	case errors.Is(err, egress.ErrBusy):

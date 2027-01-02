@@ -30,6 +30,7 @@ type readers struct {
 	*telemetry.Instrumentation
 	sdk     *sdkmetric.ManualReader
 	handler http.Handler
+	reg     metric.Registration
 }
 
 func observe(t *testing.T, m *egress.Manager) readers {
@@ -58,7 +59,7 @@ func observe(t *testing.T, m *egress.Manager) readers {
 			t.Error(err)
 		}
 	})
-	return readers{inst, sdk, handler}
+	return readers{inst, sdk, handler, reg}
 }
 
 type snapshot struct {
@@ -335,6 +336,7 @@ func TestObserveQueueSheddingAndExpiry(t *testing.T) {
 		}
 		s = r.collect(t)
 		s.check(t, "queue.waiting", "", "0")
+		s.checkWaits(t, map[string]float64{"queue_timeout": .125})
 		for _, reason := range []string{"queue_full", "queue_timeout"} {
 			s.check(t, "load_shed", "_total", "1", "reason", reason)
 			sample(t, s.prom, "svcframe_egress_operation_duration_seconds_count", "1", fmt.Sprintf("outcome=%q", reason))

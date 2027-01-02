@@ -174,16 +174,20 @@ retry and hedge budgets, queue depth, load shedding and idle expiry.
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry) instruments HTTP handlers,
 outbound operations and individual attempts. It accepts OpenTelemetry
 providers and can expose a [Prometheus scrape handler](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry/prometheus)
-on a route you choose. After installing the core above, add telemetry.
+on a route you choose. Installing telemetry v0.3.0 selects a [core revision
+after v0.7.1](https://github.com/andhash/svcframe-runtime/commit/6d15a2f11fc986698ef4f534f43885881cb59cec)
+with recovery counters and queue timing. If you need to keep exactly
+`v0.7.1`, use telemetry `v0.2.0`.
 
 ```sh
-go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0
+go get github.com/andhash/svcframe-runtime/telemetry@v0.3.0
 ```
 
 Register `inst.ObserveEgress(manager)` once per meter provider to export
-the [manager metrics](docs/telemetry.md#manager-metrics). The snapshot
-includes direct calls to `manager.Run` and `egress.RunHedged`. It omits
-destination names, IP addresses and policy names.
+the [manager metrics](docs/telemetry.md#manager-metrics), including service
+circuit states, route and service probe outcomes, AIMD recovery and a histogram
+of actual slot waits. Direct calls to `manager.Run` and `egress.RunHedged`
+are included. Labels omit destination names, IP addresses and policy names.
 
 The [loopback example](telemetry/examples/service/main.go) returns a temporary
 error on the first outbound request, retries it and prints the trace.
