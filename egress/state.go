@@ -74,6 +74,7 @@ type routeState struct {
 type managerState struct {
 	mu                      sync.Mutex
 	hosts                   map[string]*destination
+	serviceBreaker          ServiceBreakerConfig
 	admission               AdmissionConfig
 	admissionStats          AdmissionStats
 	nextExpiry              time.Time
@@ -179,16 +180,24 @@ func (s *managerState) newGeneration(c configFile, old *generation) *generation 
 // A lease reserves the sole recovery probe for this destination/address.
 // Epochs prevent late completions from a previous outage closing a new circuit.
 type lease struct {
-	route      *routeState
-	epoch      uint64
-	probe      bool
-	dest       *destination
-	limitEpoch uint64
+	route                       *routeState
+	epoch                       uint64
+	probe                       bool
+	dest                        *destination
+	limitEpoch                  uint64
+	service                     <-chan struct{}
+	serviceProbe, serviceDenied bool
 }
 
 func (g *generation) pick(d *destination, host, policy string, skip map[string]bool, kind admission) lease {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if d.service.blocked(kind != primary) {
+		if kind == primary {
+			d.service.Rejected++
+		}
+		return lease{serviceDenied: true}
+	}
 	now := time.Now()
 	for _, addr := range g.paths[policy].sources {
 		if skip[addr] {
@@ -218,7 +227,11 @@ func (g *generation) reserve(d *destination, host, addr string) lease {
 		r = &routeState{Route: Route{Host: host, Address: addr, State: "closed"}}
 		g.routes[addr][host] = r
 	}
-	return lease{route: r, epoch: r.epoch, probe: r.probing, dest: d, limitEpoch: d.epoch}
+	return lease{
+		route: r, epoch: r.epoch, probe: r.probing,
+		dest: d, limitEpoch: d.epoch,
+		service: d.service.signal(), serviceProbe: d.service.reserve(),
+	}
 }
 
 func (g *generation) finish(l lease, policy string, b Breaker, started time.Time, retry bool, result outcome) {
@@ -228,6 +241,9 @@ func (g *generation) finish(l lease, policy string, b Breaker, started time.Time
 	completed := time.Now()
 	now := completed.UTC()
 	r := l.route
+	if l.service != nil {
+		g.finishService(l, policy, result, completed)
+	}
 	if result.reason == "canceled" {
 		if l.probe && r.epoch == l.epoch {
 			r.probing = false
@@ -337,6 +353,7 @@ func (m *Manager) view(extra *controlView) View {
 	v.Revision = g.rev
 	if extra != nil {
 		extra.Config = g.cfg
+		extra.ServiceCircuits = g.serviceCircuits()
 		extra.AdaptiveLimits = g.adaptiveLimits()
 		if g.admission != (AdmissionConfig{}) {
 			stats := g.stats()

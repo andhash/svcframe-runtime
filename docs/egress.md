@@ -416,12 +416,12 @@ Enabling expiry starts the idle clock for already inactive destinations.
 Changing a positive TTL keeps elapsed idle time.
 
 New operations reclaim expired entries before checking the 512 limit.
-`View`, `Metrics`, `AdaptiveLimits`, `AdmissionStats` and control reads also trigger
+`View`, `Metrics`, `AdaptiveLimits`, `ServiceCircuits`, `AdmissionStats` and control reads also trigger
 cleanup. There is no background timer. An active breaker cooldown delays
 eviction until its end. If no entry can be reclaimed, a new destination
 still returns `ErrBusy`.
 
-Eviction drops that destination's routes, active selections, failure windows,
+Eviction drops that destination's service circuit, routes, active selections, failure windows,
 learned concurrency and local budgets. A returning host starts with fresh
 state, including a full per-minute bucket and empty relative credit.
 Global budgets, counters and recent events survive. Choose a TTL long
@@ -628,6 +628,86 @@ To restore the consecutive-failure rule, fetch a fresh snapshot, call
 back to v0.1.x, clear all window entries so the older strict JSON decoder
 can load the file.
 
+## Service-level circuit breaker
+
+A destination can return persistent HTTP errors over a healthy connection.
+From v0.7.0, enable `service_breaker` at the top level of the egress file
+to pause traffic across **all policies and source IPs** for that lowercase
+host and effective port. Paths and query parameters share a circuit.
+Use separate managers if unrelated APIs on one host need isolation.
+The option is off by default and works independently of AIMD.
+
+```json
+{
+  "enabled": true,
+  "policies": {"catalog": {"mode": "system", "max_attempts": 2}},
+  "service_breaker": {
+    "enabled": true,
+    "failure_threshold": 5,
+    "recovery_threshold": 1,
+    "cooldown_ms": 1000,
+    "max_cooldown_ms": 30000
+  }
+}
+```
+
+| Field in `service_breaker` | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | false | Enable HTTP circuit breaking |
+| `failure_threshold` | 5 | Consecutive eligible failures to open, 1–10000 |
+| `recovery_threshold` | 1 | Successful probes to close, 1–100 |
+| `cooldown_ms` | 1000 | First pause, 1–86400000 ms |
+| `max_cooldown_ms` | Larger of 30000 and `cooldown_ms` | Cap between `cooldown_ms` and 86400000 ms |
+| `include_408`, `include_429` | false | Also count the corresponding status. Enable only if it signals a destination-wide failure |
+| `window` | disabled | A [sliding window](#sliding-failure-windows) over HTTP outcomes, replacing `failure_threshold` |
+
+For example, set `"window":{"size":100,"seconds":30,"min_samples":20,"failure_percent":50}`
+inside `service_breaker` to open when half the eligible attempts fail.
+A successful response can complete the minimum sample. The caller still
+receives its result. A fresh sample starts after recovery.
+
+1. In `closed`, every managed `Do` returning 500–599 counts, including
+   retries and completed hedges, even when the callback returns nil. A
+   2xx response with a successful callback breaks the streak. Other
+   statuses, application errors on 2xx, cancellations, canceled losing
+   copies and attempts without an HTTP response are neutral. Keep checking
+   status in the callback. A nil return still ends the operation successfully.
+2. When the threshold is reached, the destination becomes `open`.
+   New operations return `egress.ErrServiceOpen` before queueing. Pending
+   slot waits and retry backoff on the circuit are interrupted. A blocked
+   retry returns the previous error without spending a retry token.
+   Already executing callbacks can finish. Late results cannot undo the trip.
+   No new speculative copy starts while the circuit is open.
+3. After the cooldown, one live primary on an eligible route becomes
+   the `half_open` probe. Other operations fail fast while it runs.
+   Probes use normal capacity and deadlines, without retries or hedging.
+   A neutral result releases the probe for another call. Successful probes
+   can follow immediately until the recovery threshold is met. A failure
+   reopens the circuit and doubles the backoff. A longer `Retry-After` on
+   the triggering error can extend the pause up to `max_cooldown_ms`.
+   Short pauses detect recovery sooner at the cost of more probes.
+
+Use `m.ServiceCircuits()` to see states, next probe times, failures,
+openings, probes and first-attempt rejections. Route metrics and `ErrOpen`
+still describe network paths. HTTP failures alone never cause failover.
+AIMD still observes admitted attempts. A service rejection has no AIMD
+feedback. See the [control API](control.md#wire-contract) for live updates.
+
+```go
+rev, rule := m.ServiceBreaker()
+rule.Enabled = true
+rule.FailureThreshold = 5
+if err := m.ApplyServiceBreaker(rev, rule); err != nil {
+    return err
+}
+```
+
+Run the [loopback example](../egress/example_test.go) with
+`go test -run '^ExampleManager_ApplyServiceBreaker$' -v ./egress`.
+To disable the rule before downgrading to v0.6.x or earlier, apply
+`egress.ServiceBreakerConfig{}` or send `"service_breaker":{}` in a
+full control update.
+
 ## HTTP client requirements
 
 Use nil for `http.DefaultClient` or reuse a client backed by a standard
@@ -642,5 +722,5 @@ hostname and effective port. It only follows redirects from a GET within
 the same scheme and destination, up to four redirects, subject to your
 client's `CheckRedirect`. Check the returned status for unfollowed redirects.
 
-For `ErrPolicy`, `ErrOpen`, `ErrBusy` or suppressed retries, see
+For `ErrPolicy`, `ErrOpen`, `ErrServiceOpen`, `ErrBusy` or suppressed retries, see
 [diagnosing an operation](control.md#diagnose-an-operation).

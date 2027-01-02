@@ -153,6 +153,9 @@ func (g *generation) expireIdle() {
 		expires := d.idleSince.Add(ttl)
 		if !expires.After(now) {
 			// Eviction must not shorten a circuit's active cooldown.
+			if d.service != nil && d.service.Until.After(expires) {
+				expires = d.service.Until
+			}
 			for _, routes := range g.routes {
 				if r := routes[host]; r != nil && r.Until.After(expires) {
 					expires = r.Until

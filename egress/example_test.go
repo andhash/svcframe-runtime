@@ -262,3 +262,55 @@ func ExampleManager_Run() {
 	fmt.Println(message, requests.Load(), m.View().Routes[0].Retries)
 	// Output: hello 2 1
 }
+
+// Suppress requests to a failing service across all source addresses.
+func ExampleManager_ApplyServiceBreaker() {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	m, err := egress.Open("", nil)
+	if err != nil {
+		panic(err)
+	}
+	v := m.View()
+	v.Config.Enabled = true
+	v.Config.Policies["catalog"] = egress.Policy{Mode: "system"}
+	if err = m.Apply(v.Revision, v.Config); err != nil {
+		panic(err)
+	}
+	rev, rule := m.ServiceBreaker()
+	rule.Enabled, rule.FailureThreshold = true, 2
+	if err = m.ApplyServiceBreaker(rev, rule); err != nil {
+		panic(err)
+	}
+
+	for range 3 {
+		err := m.Run(context.Background(), "catalog", upstream.URL, egress.Options{}, func(ctx context.Context) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstream.URL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := egress.Do(upstream.Client(), req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode >= 500 {
+				return fmt.Errorf("HTTP %d", resp.StatusCode)
+			}
+			return nil
+		})
+		if errors.Is(err, egress.ErrServiceOpen) {
+			fmt.Println("service open")
+			continue
+		}
+		fmt.Println(err)
+	}
+	fmt.Println(m.ServiceCircuits()[0].Rejected, m.Metrics().Open)
+	// Output:
+	// HTTP 503
+	// HTTP 503
+	// service open
+	// 1 0
+}

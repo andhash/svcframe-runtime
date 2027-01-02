@@ -11,6 +11,7 @@ import (
 // Validation fills in defaults. A saved policy must still validate and
 // have the same revision after a reload.
 func FuzzConfig(f *testing.F) {
+	f.Add([]byte(`{"service_breaker":{"enabled":true,"window":{"size":16,"min_samples":8,"failure_percent":75}}}`))
 	f.Add([]byte(`{"aimd":{"enabled":true},"aimd_recovery":{"enabled":true,"success_threshold":2,"cooldown_ms":1000}}`))
 	f.Add([]byte(`{"admission":{"max_queued":64,"max_queued_per_host":4,"max_queue_wait_ms":100,"idle_ttl_seconds":300}}`))
 	f.Add([]byte(`{"admission":{"shed_when_busy":true}}`))
@@ -191,6 +192,76 @@ func FuzzAIMDRecovery(f *testing.F) {
 					t.Fatal("unprotected increase", i)
 				}
 			}
+		}
+	})
+}
+
+// Compare consecutive-failure detection and recovery with a simple model.
+// Advance directly to the next eligible probe when the circuit is open.
+func FuzzServiceBreaker(f *testing.F) {
+	f.Add([]byte{1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0})
+	f.Add([]byte{0, 0, 1, 2, 3, 4, 5, 1, 1, 0, 1})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 3 || len(data) > 2048 {
+			return
+		}
+		c := ServiceBreakerConfig{Enabled: true, FailureThreshold: 1 + int(data[0])%10, RecoveryThreshold: 1 + int(data[1])%5, CooldownMS: 100, MaxCooldownMS: 800}
+		m := managerState{serviceBreaker: c}
+		s := newService("peer:443", true)
+		d := destination{service: s}
+		now := time.Unix(0, 0)
+		state := "closed"
+		var successes, failures int
+		var openings, probes uint64
+		for _, v := range data[2:] {
+			if state != "closed" {
+				state = "half_open"
+				probes++
+			}
+			l := lease{dest: &d, service: s.signal(), serviceProbe: s.reserve()}
+			var result outcome
+			switch v % 6 {
+			case 0:
+				result.status = 200
+				failures = 0
+				if state == "half_open" {
+					successes++
+					if successes == c.RecoveryThreshold {
+						state = "closed"
+						successes = 0
+					}
+				}
+			case 1:
+				result = outcome{reason: "http_500", status: 500}
+				failures++
+				if state == "half_open" || failures == c.FailureThreshold {
+					state = "open"
+					successes, failures = 0, 0
+					openings++
+				}
+			case 2:
+				result = outcome{reason: "canceled", status: 503}
+			case 3:
+				result = outcome{reason: "http_429", status: 429}
+			case 4:
+				result = outcome{reason: "connection", link: true}
+			case 5:
+				result = outcome{status: 200, reason: "application"}
+			}
+			m.finishService(l, "peer", result, now)
+			if s.State != state || s.Openings != openings || s.Probes != probes || s.Probing ||
+				(state == "closed" && !s.Until.IsZero()) || (state == "open" && (!s.Until.After(now) || s.Until.After(now.Add(800*time.Millisecond)))) {
+				t.Fatalf("expected %s, %d openings, %d probes, got %+v", state, openings, probes, s.ServiceCircuit)
+			}
+			if state == "open" {
+				// A stale completion must never count as a successful probe.
+				before := s.ServiceCircuit
+				m.finishService(l, "peer", outcome{status: 200}, now)
+				if s.ServiceCircuit != before {
+					t.Fatal("late completion", before, s.ServiceCircuit)
+				}
+			}
+			now = now.Add(time.Second)
 		}
 	})
 }

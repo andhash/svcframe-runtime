@@ -43,12 +43,14 @@ func TestLocalControlContract(t *testing.T) {
 	}}
 	defer client.CloseIdleConnections()
 	type config struct {
+		Service egress.ServiceBreakerConfig `json:"service_breaker"`
 		egress.Configuration
 		Budgets   egress.RelativeBudgets    `json:"relative_budgets"`
 		Admission egress.AdmissionConfig    `json:"admission"`
 		Recovery  egress.AIMDRecoveryConfig `json:"aimd_recovery"`
 	}
 	var settings config
+	var services []egress.ServiceCircuit
 	var limits []egress.AdaptiveLimit
 	var admissionStats *egress.AdmissionStats
 	call := func(method, body string, status int) string {
@@ -63,11 +65,12 @@ func TestLocalControlContract(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		var data struct {
-			Revision string                 `json:"revision"`
-			Error    string                 `json:"error"`
-			Config   config                 `json:"config"`
-			Limits   []egress.AdaptiveLimit `json:"adaptive_limits"`
-			Stats    *egress.AdmissionStats `json:"admission_stats"`
+			Services []egress.ServiceCircuit `json:"service_circuits"`
+			Revision string                  `json:"revision"`
+			Error    string                  `json:"error"`
+			Config   config                  `json:"config"`
+			Limits   []egress.AdaptiveLimit  `json:"adaptive_limits"`
+			Stats    *egress.AdmissionStats  `json:"admission_stats"`
 		}
 		if err = json.NewDecoder(resp.Body).Decode(&data); err != nil {
 			t.Fatal(err)
@@ -76,6 +79,7 @@ func TestLocalControlContract(t *testing.T) {
 			t.Fatalf("%s returned %d %+v", method, resp.StatusCode, data)
 		}
 		settings = data.Config
+		services = data.Services
 		limits = data.Limits
 		admissionStats = data.Stats
 		return data.Revision
@@ -206,6 +210,27 @@ func TestLocalControlContract(t *testing.T) {
 	rev = put(`,"admission":{}`, 200)
 	if rev != before || admissionStats != nil {
 		t.Fatal("admission reset changed legacy contract")
+	}
+
+	put(`,"service_breaker":{"enabled":true,"cooldown_ms":-1}`, 400)
+	put(`,"service_breaker":{"unknown":true}`, 400)
+	rev = put(`,"service_breaker":{"enabled":true,"failure_threshold":3,"include_429":true}`, 200)
+	if rev == before || call("GET", "", 200) != rev || !settings.Service.Enabled || !settings.Service.Include429 || settings.Service.FailureThreshold != 3 || len(services) != 1 || services[0].Host != "example.test:443" {
+		t.Fatal(settings, services)
+	}
+	if put("", 200) != rev || !settings.Service.Enabled {
+		t.Fatal("legacy PUT dropped service breaker")
+	}
+	saved, err = egress.Open(file, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, rule := saved.ServiceBreaker(); got != rev || rule != settings.Service || len(saved.ServiceCircuits()) != 0 {
+		t.Fatal(got, rule)
+	}
+	rev = put(`,"service_breaker":{}`, 200)
+	if rev != before || services != nil || settings.Service != (egress.ServiceBreakerConfig{}) {
+		t.Fatal("reset did not restore legacy format")
 	}
 
 	// The option can be staged before AIMD is enabled. Older controllers

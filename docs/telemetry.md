@@ -9,7 +9,7 @@ first available in a stable core release in v0.5.1. The root module and
 in your application, run the following command.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.6.0 github.com/andhash/svcframe-runtime/telemetry@v0.2.0
+go get github.com/andhash/svcframe-runtime@v0.7.0 github.com/andhash/svcframe-runtime/telemetry@v0.2.0
 ```
 
 After importing the packages you use, run `go mod tidy` to record their
@@ -21,6 +21,12 @@ With core v0.6.0, [faster AIMD recovery](egress.md#faster-aimd-recovery)
 uses the same limit and adjustment metrics. Compare increases, decreases,
 queue timeouts and end-to-end latency over the same interval. The aggregate
 metrics do not identify individual hosts or report cooldown state.
+
+With core v0.7.0, the [service-level circuit breaker](egress.md#service-level-circuit-breaker)
+has separate diagnostics in `manager.ServiceCircuits()` and `GET /egress`.
+Telemetry v0.2.0 reports `ErrServiceOpen` as the generic `error` outcome
+in `Instrumentation.Run`. Route circuit metrics continue to count only
+network routes.
 
 ## Trace a retry on loopback
 

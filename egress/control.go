@@ -24,9 +24,10 @@ type Update struct {
 
 type controlView struct {
 	View
-	Config         configFile      `json:"config"`
-	AdaptiveLimits []AdaptiveLimit `json:"adaptive_limits,omitempty"`
-	AdmissionStats *AdmissionStats `json:"admission_stats,omitempty"`
+	Config          configFile       `json:"config"`
+	AdaptiveLimits  []AdaptiveLimit  `json:"adaptive_limits,omitempty"`
+	AdmissionStats  *AdmissionStats  `json:"admission_stats,omitempty"`
+	ServiceCircuits []ServiceCircuit `json:"service_circuits,omitempty"`
 }
 
 // Listen starts serving GET and PUT /egress on a mode 0600 Unix socket and
@@ -35,7 +36,8 @@ type controlView struct {
 // the listener. Both methods return a [View] on success. PUT takes an [Update].
 // The config field in either direction can also include failure_windows
 // and aimd from [Configuration], relative_budgets from [RelativeBudgets],
-// admission from [AdmissionConfig] and aimd_recovery from [AIMDRecoveryConfig].
+// admission from [AdmissionConfig], aimd_recovery from [AIMDRecoveryConfig]
+// and service_breaker from [ServiceBreakerConfig].
 // Omit any of these fields to preserve it or send
 // {} to clear it. With AIMD enabled, adaptive_limits shows live limits.
 func (m *Manager) Listen(ctx context.Context, path string) error {
@@ -84,10 +86,11 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 			Revision string `json:"revision"`
 			Config   struct {
 				Settings
-				AIMD            *AIMDConfig         `json:"aimd"`
-				RelativeBudgets *RelativeBudgets    `json:"relative_budgets"`
-				Admission       *AdmissionConfig    `json:"admission"`
-				AIMDRecovery    *AIMDRecoveryConfig `json:"aimd_recovery"`
+				AIMD            *AIMDConfig           `json:"aimd"`
+				RelativeBudgets *RelativeBudgets      `json:"relative_budgets"`
+				Admission       *AdmissionConfig      `json:"admission"`
+				AIMDRecovery    *AIMDRecoveryConfig   `json:"aimd_recovery"`
+				ServiceBreaker  *ServiceBreakerConfig `json:"service_breaker"`
 			} `json:"config"`
 		}
 		err := svcframe.DecodeJSON(r.Body, &update, 64<<10)
@@ -108,6 +111,9 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 				}
 				if c.AIMDRecovery != nil {
 					next.AIMDRecovery = *c.AIMDRecovery
+				}
+				if c.ServiceBreaker != nil {
+					next.ServiceBreaker = *c.ServiceBreaker
 				}
 				if c.Admission != nil {
 					next.Admission = *c.Admission
@@ -134,7 +140,7 @@ func (m *Manager) control(w http.ResponseWriter, r *http.Request) {
 	var v controlView
 	v.View = m.view(&v)
 	if len(v.Config.FailureWindows) == 0 && !v.Config.AIMD.Enabled && !v.Config.AIMDRecovery.Enabled &&
-		v.Config.RelativeBudgets == (RelativeBudgets{}) && v.AdmissionStats == nil {
+		v.Config.RelativeBudgets == (RelativeBudgets{}) && v.AdmissionStats == nil && !v.Config.ServiceBreaker.Enabled {
 		json.NewEncoder(w).Encode(v.View)
 		return
 	}

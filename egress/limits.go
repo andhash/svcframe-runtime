@@ -11,6 +11,7 @@ import (
 // The manager's mutex protects each destination. A queued attempt owns
 // a slot as soon as its ready channel is closed, even before it resumes.
 type destination struct {
+	service   *serviceState
 	host      string
 	users     int // entire operations, including retry delays and concurrent copies
 	idleSince time.Time
@@ -41,6 +42,14 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 		s.mu.Unlock()
 		return primary, err
 	}
+	if d.service.blocked(retry) {
+		if !retry {
+			d.service.Rejected++
+		}
+		s.mu.Unlock()
+		return primary, ErrServiceOpen
+	}
+	stop := d.service.signal()
 	// Decide when to charge the retry under the same settings that
 	// govern queue admission, even during a live configuration change.
 	kind := primary
@@ -66,10 +75,10 @@ func (s *managerState) acquire(ctx context.Context, d *destination, slots chan s
 		s.admissionStats.Waiting++
 	}
 	s.mu.Unlock()
-	return kind, s.waitForSlots(ctx, d, slots, a, waiter)
+	return kind, s.waitForSlots(ctx, d, slots, a, waiter, stop, retry)
 }
 
-func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots chan struct{}, a AdmissionConfig, waiter *list.Element) error {
+func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots chan struct{}, a AdmissionConfig, waiter *list.Element, stop <-chan struct{}, retry bool) error {
 	wait := ctx
 	if a.MaxQueueWaitMS > 0 && (waiter != nil || slots != nil) {
 		var cancel context.CancelFunc
@@ -78,9 +87,15 @@ func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots c
 	}
 	if waiter != nil {
 		ready := waiter.Value.(chan struct{})
+		var interrupted bool
 		select {
 		case <-ready:
 		case <-wait.Done():
+			interrupted = true
+		case <-stop:
+			interrupted = true
+		}
+		if interrupted {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			select {
@@ -92,10 +107,10 @@ func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots c
 				d.waiters.Remove(waiter)
 				s.admissionStats.Waiting--
 			}
-			return s.waitError(ctx)
+			return s.waitError(ctx, d, stop, retry)
 		}
 	}
-	if err := takeSlot(wait, slots, a.ShedWhenBusy); err != nil {
+	if err := takeSlot(wait, slots, a.ShedWhenBusy, stop); err != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		d.inFlight--
@@ -104,21 +119,29 @@ func (s *managerState) waitForSlots(ctx context.Context, d *destination, slots c
 			s.admissionStats.Rejected++
 			return err
 		}
-		return s.waitError(ctx)
+		return s.waitError(ctx, d, stop, retry)
 	}
 	return nil
 }
 
 // An operation deadline or explicit cancellation is not local shedding.
-func (s *managerState) waitError(ctx context.Context) error {
+func (s *managerState) waitError(ctx context.Context, d *destination, stop <-chan struct{}, retry bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	select {
+	case <-stop:
+		if !retry && d.service != nil {
+			d.service.Rejected++
+		}
+		return ErrServiceOpen
+	default:
 	}
 	s.admissionStats.TimedOut++
 	return ErrQueueTimeout
 }
 
-func takeSlot(ctx context.Context, slots chan struct{}, immediate bool) error {
+func takeSlot(ctx context.Context, slots chan struct{}, immediate bool, stop <-chan struct{}) error {
 	if slots == nil || ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -133,6 +156,8 @@ func takeSlot(ctx context.Context, slots chan struct{}, immediate bool) error {
 	select {
 	case slots <- struct{}{}:
 		return nil
+	case <-stop:
+		return ErrServiceOpen
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -179,6 +204,12 @@ func (b *bucket) resize(now time.Time, oldRate, newRate int) {
 
 func (s *managerState) setLimits(c configFile) {
 	s.setAdmission(c.Admission)
+	if c.ServiceBreaker != s.serviceBreaker {
+		s.serviceBreaker = c.ServiceBreaker
+		for _, d := range s.hosts {
+			d.service = newService(d.host, c.ServiceBreaker.Enabled)
+		}
+	}
 	changed := c.Parallel != s.parallel || c.AIMD != s.aimd || c.AIMDRecovery != s.recovery
 	if c.RetryPerMinute == s.rate && !changed &&
 		s.relative.Retry.equal(c.RelativeBudgets.Retry) && s.relative.Hedge.equal(c.RelativeBudgets.Hedge) {
@@ -219,7 +250,7 @@ func (s *managerState) target(host string) *destination {
 	if len(s.hosts) >= 512 {
 		return nil
 	}
-	d := &destination{host: host, limit: s.parallel}
+	d := &destination{host: host, limit: s.parallel, service: newService(host, s.serviceBreaker.Enabled)}
 	s.hosts[host] = d
 	return d
 }

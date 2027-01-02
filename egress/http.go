@@ -31,6 +31,7 @@ type Options struct {
 	Slots chan struct{}
 }
 type outcome struct {
+	status      int
 	reason      string
 	link, retry bool
 	delay       time.Duration
@@ -46,6 +47,7 @@ type attempt struct {
 	waiting    atomic.Bool // transport queue, before a dial or a connection
 	completed  atomic.Bool // HTTP exchange or callback has returned
 	headers    bool
+	status     int
 }
 type poolKey struct {
 	base    *http.Transport
@@ -194,6 +196,7 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	}
 	a.headers = true
 	status := resp.StatusCode
+	a.status = status
 	if status >= 300 {
 		a.result = outcome{reason: fmt.Sprintf("http_%d", status), retry: status == 408 || status == 429 || status >= 500}
 		if h := resp.Header.Get("Retry-After"); h != "" {
@@ -273,7 +276,9 @@ func (m *Manager) begin(name, rawURL string) (*generation, Policy, *destination,
 }
 
 // Run executes fn under the named policy for rawURL. The policy deadline
-// covers slot waits, attempts and backoff. [AdmissionConfig] can reject
+// covers slot waits, attempts and backoff. [ErrServiceOpen] rejects a first
+// attempt when the optional HTTP circuit is open. A blocked retry returns
+// the last callback error. [AdmissionConfig] can reject
 // waits with [ErrQueueFull] or [ErrQueueTimeout]. Each invocation must build a
 // fresh request with its supplied context, including any body and signature.
 // If the policy deadline expires while waiting for response headers after
@@ -314,7 +319,7 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 	var last error
 	for n := 0; n < p.Attempts; n++ {
 		kind, err := g.acquire(ctx, d, opt.Slots, n > 0)
-		if kind == deniedRetry {
+		if kind == deniedRetry || (last != nil && err == ErrServiceOpen) {
 			return zero, last
 		}
 		if err != nil {
@@ -328,6 +333,9 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 			g.releaseSlots(d, opt.Slots)
 			if last != nil {
 				return zero, last
+			}
+			if lease.serviceDenied {
+				return zero, ErrServiceOpen
 			}
 			return zero, ErrOpen
 		}
@@ -343,7 +351,7 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 		if last == nil {
 			return r.value, nil
 		}
-		if !opt.ReplaySafe || !result.retry || n+1 >= p.Attempts {
+		if lease.serviceProbe || !opt.ReplaySafe || !result.retry || n+1 >= p.Attempts {
 			return zero, last
 		}
 		if result.link && p.Mode == "failover" {
@@ -362,12 +370,18 @@ func run[T any](parent context.Context, m *Manager, name, rawURL string, opt Opt
 			}
 		}
 		delay := max(result.delay, time.Duration(50+rand.IntN(101))*time.Millisecond<<n)
-		if !fits(ctx, delay) || !g.allowRetryWait(d) {
+		if !fits(ctx, delay) {
+			return zero, last
+		}
+		stop, ok := g.allowRetryWait(d)
+		if !ok {
 			return zero, last
 		}
 		select {
 		case <-ctx.Done():
 			return zero, ctx.Err()
+		case <-stop:
+			return zero, last
 		case <-time.After(delay):
 		}
 	}
@@ -394,7 +408,8 @@ func serialAttempt[T any](parent, ctx context.Context, name string, opt Options,
 	defer func() { a.g.finish(l, name, a.p.Breaker, start, n > 0, r.outcome) }()
 	// Reserve time for a backup if the peer accepts TCP but never sends headers.
 	attemptCtx := ctx
-	if a.p.Mode == "failover" && opt.ReplaySafe {
+	// A service probe cannot retry, so it owns the whole remaining deadline.
+	if !l.serviceProbe && a.p.Mode == "failover" && opt.ReplaySafe {
 		remaining := min(a.p.Attempts-n, len(a.p.Addresses)-skipped)
 		if remaining > 1 {
 			deadline, _ := ctx.Deadline()
@@ -409,6 +424,7 @@ func serialAttempt[T any](parent, ctx context.Context, name string, opt Options,
 func invoke[T any](parent, ctx, attemptCtx context.Context, a *attempt, fn func(context.Context) (T, error)) attemptResult[T] {
 	value, last := fn(context.WithValue(attemptCtx, attemptKey{}, a))
 	result := a.result
+	result.status = a.status
 	if err := ctx.Err(); err != nil {
 		last = err
 		// The whole operation is over. Keep a real header timeout for

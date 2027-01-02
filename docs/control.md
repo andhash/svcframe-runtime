@@ -116,6 +116,17 @@ remains configured while AIMD is disabled. Send `"aimd_recovery":{}`
 to clear it and omit it from the saved file and GET response. The
 normalized rule enters the revision. Live credit and cooldown do not.
 
+From v0.7.0, `config.service_breaker` controls the
+[service-level circuit breaker](egress.md#service-level-circuit-breaker).
+Omission preserves the rule. Supply an object to replace it or `{}` to
+disable it. `m.ServiceBreaker()` and `m.ApplyServiceBreaker(rev, rule)`
+use the same revision. Changing the normalized rule resets HTTP circuits.
+Other updates preserve HTTP health, cooldowns and running probes.
+The read-only `service_circuits` array reports `host`, `state`, `retry_at`
+when applicable, `probing`, `openings`, `probes`, `rejected`, `failures`
+and `last_failure_status` when present. It is omitted when empty.
+These process-local values never enter the saved file or revision.
+
 | HTTP status | JSON `error` | What to check |
 | --- | --- | --- |
 | `400` | `invalid_egress` | Check the JSON shape, size, [policy limits](egress.md#configure-limits-and-recovery) and assigned local IPs. |
@@ -166,6 +177,7 @@ history. Inspect the manager that actually runs the outbound requests.
 | --- | --- |
 | `ErrPolicy` | Check `config.enabled` and the exact policy name. `Run` requires a name. |
 | `ErrOpen` | No eligible route was available for the first attempt. Inspect `routes[].state` and `retry_at`. Recovery probes use real traffic. |
+| `ErrServiceOpen` | The HTTP circuit blocks this host and port across policies. Check `service_circuits` or `m.ServiceCircuits()` for the last failure and probe time. |
 | `ErrBusy` | All 512 destination entries are in use or retained. Check host selection and `admission.idle_ttl_seconds`. |
 | `ErrQueueFull` | The host or global FIFO has reached its cap, or `shed_when_busy` prevented waiting. Inspect `admission_stats.rejected`. |
 | `ErrQueueTimeout` | A host or application slot was unavailable within `max_queue_wait_ms`. Inspect `admission_stats.timed_out`. |
@@ -176,7 +188,7 @@ history. Inspect the manager that actually runs the outbound requests.
 `routes` groups attempts, successes, retries and switches by destination
 and source. `p95_ms` uses up to 128 recent samples. `active` records the
 last selected successful source per host and policy. `events` retains up
-to 100 recent transitions, including `switched`, `recovered` and
+to 100 recent transitions, including `switched`, `recovered`, `service_open`, `service_recovered` and
 `configuration_changed`. Events expose destination hosts and source
 addresses but omit paths, query strings, headers and bodies.
 

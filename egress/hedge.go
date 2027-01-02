@@ -46,7 +46,7 @@ func RunHedged[T any](parent context.Context, m *Manager, name, rawURL string, o
 		return zero, errors.New("egress hedge delay must be positive")
 	}
 	first := func(ctx context.Context, a *attempt, l lease) attemptResult[T] {
-		if !opt.ReplaySafe || a.p.Attempts < 2 || l.probe || !fits(ctx, delay) {
+		if !opt.ReplaySafe || a.p.Attempts < 2 || l.probe || l.serviceProbe || !fits(ctx, delay) {
 			return serialAttempt(parent, ctx, name, opt, a, l, 0, 0, fn)
 		}
 		return raceAttempts(parent, ctx, name, opt, delay, a, l, fn)
@@ -61,6 +61,7 @@ func (a *attempt) tryHedge(ctx context.Context, name string, first lease, slots 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if ctx.Err() != nil || a.completed.Load() || a.waiting.Load() ||
+		first.service != d.service.signal() || d.service.blocked(true) ||
 		d.inFlight >= d.limit || d.waiters.Len() > 0 || first.route.State != "closed" || first.route.epoch != first.epoch {
 		return lease{}
 	}

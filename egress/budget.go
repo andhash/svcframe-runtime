@@ -154,21 +154,25 @@ const (
 
 // Skip backoff if either balance is insufficient. The wait reserves no
 // tokens. After it, prepareRetry checks the current rules and balances.
-func (s *managerState) allowRetryWait(d *destination) bool {
+func (s *managerState) allowRetryWait(d *destination) (<-chan struct{}, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.relative.Retry == nil {
-		return s.checkFixed(d)
+	if d.service.blocked(true) {
+		return nil, false
 	}
-	return s.checkRelative(s.credit.retry, d.credit.retry)
+	stop := d.service.signal()
+	if s.relative.Retry == nil {
+		return stop, s.checkFixed(d)
+	}
+	return stop, s.checkRelative(s.credit.retry, d.credit.retry)
 }
 
 // Preserve the legacy fixed charge before queueing unless admission
-// controls are active. Defer the debit for bounded waits and relative
-// budgets so a rejected attempt cannot consume credit. The caller holds mu.
+// controls or HTTP circuits are active. Defer the debit in those modes
+// and for relative budgets so rejected attempts cannot consume credit. The caller holds mu.
 func (s *managerState) prepareRetry(d *destination) admission {
 	if s.relative.Retry == nil {
-		if s.admission.limitsWait() {
+		if s.admission.limitsWait() || d.service != nil {
 			if s.checkFixed(d) {
 				return pendingRetry
 			}

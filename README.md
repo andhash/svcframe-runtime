@@ -5,7 +5,7 @@
 SvcFrame Runtime adds liveness and readiness probes, bearer-token access rules
 and graceful shutdown to a Go `net/http` service. Its optional `egress` package
 runs outbound requests with a shared deadline, bounded retries, optional
-hedging, adaptive concurrency, bounded queues and failover between
+hedging, adaptive concurrency, bounded queues, HTTP circuit breaking and failover between
 **local source IPs**.
 
 Both packages use only the Go standard library. You can use either one on its
@@ -17,7 +17,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.6.0
+go get github.com/andhash/svcframe-runtime@v0.7.0
 ```
 
 | Import path | Go package | Use for |
@@ -97,6 +97,13 @@ By default the circuit breaker opens after two consecutive route failures.
 A policy can opt into a [sliding failure window](docs/egress.md#sliding-failure-windows)
 to detect intermittent outages. For example, count up to 100 attempts
 in the last 30 seconds and open at 50% failures after at least 20 samples.
+
+Starting in v0.7.0, add `"service_breaker": {"enabled": true}` to opt
+into a [service-level circuit breaker](docs/egress.md#service-level-circuit-breaker).
+Five consecutive HTTP 5xx responses pause calls to that host and port
+across all source IPs. New calls return `egress.ErrServiceOpen`. After
+one second a single live request can probe recovery. The existing route
+breaker continues to track network failures independently.
 
 Add `"aimd": {"enabled": true}` to the egress configuration
 to enable [adaptive concurrency](docs/egress.md#adaptive-concurrency).
@@ -233,12 +240,14 @@ go test -run='^$' -fuzz='^FuzzConfig$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzRelativeBudgets$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzAIMD$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzAIMDRecovery$' -fuzztime=30s ./egress
+go test -run='^$' -fuzz='^FuzzServiceBreaker$' -fuzztime=30s ./egress
 go test -run='^$' -fuzz='^FuzzFailureWindow$' -fuzztime=30s ./egress
 (cd telemetry && go test -run='^$' -fuzz='^FuzzHandler$' -fuzztime=30s .)
 ```
 
 Benchmarks measure readiness and protected requests, serial and parallel
-egress calls with fixed limits, adaptive limits and relative budgets, a fast primary with hedging
+egress calls with fixed limits, adaptive limits and relative budgets,
+service circuit checks, a fast primary with hedging
 enabled, and OpenTelemetry collection
 with 1 and 512 destinations.
 CI logs timings and allocations without imposing a timing threshold.

@@ -23,6 +23,8 @@ type BudgetMetrics struct {
 }
 
 // Metrics is an aggregate snapshot without destination or policy identifiers.
+// Closed, Open and HalfOpen count physical routes. See [Manager.ServiceCircuits]
+// for the independent HTTP circuit states.
 // InFlight counts occupied host slots, including waits for application slots.
 // The three AIMD limits and LimitedDestinations are zero when AIMD is off.
 // Increases and Decreases count actual changes from feedback, excluding

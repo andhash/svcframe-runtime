@@ -90,3 +90,30 @@ func benchmarkRun(b *testing.B, m *Manager) {
 		})
 	})
 }
+
+// Measure accounting without network I/O for the disabled, healthy,
+// windowed and fast-rejection paths.
+func BenchmarkServiceBreaker(b *testing.B) {
+	for _, name := range []string{"disabled", "closed", "window", "open"} {
+		b.Run(name, func(b *testing.B) {
+			m := fixture(b)
+			c := ServiceBreakerConfig{Enabled: name != "disabled", FailureThreshold: 1, CooldownMS: 86400000}
+			if name == "window" {
+				c.Window = FailureWindow{Size: 100, MinSamples: 20, FailurePercent: 50}
+			}
+			setService(b, m, c)
+			var want error
+			if name == "open" {
+				serviceCall(b, m, 500)
+				want = ErrServiceOpen
+			}
+			response := serviceResponse(200)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := m.Run(b.Context(), "quotes", example, Options{}, response); err != want {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
