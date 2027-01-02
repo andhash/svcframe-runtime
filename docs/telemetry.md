@@ -3,20 +3,19 @@
 [Overview](../README.md) · [HTTP](http.md) · [Outbound requests](egress.md) · [Runnable example](../telemetry/examples/service/main.go)
 
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry)
-requires Go 1.26+. Version v0.2.0 uses the aggregate snapshot introduced in
-[core commit b63eebd](https://github.com/andhash/svcframe-runtime/commit/b63eebd77c983ecacca9c2807742609a289ae27a).
-Go selects `v0.5.1-0.20261230141021-b63eebd77c98` automatically when upgrading
-from v0.5.0. If you need to keep the core pinned to exactly v0.5.0, use
-telemetry v0.1.0 until you can upgrade both.
-The root module and `egress` still use only the standard library.
-Install telemetry separately in your application.
+requires Go 1.26+. Telemetry v0.2.0 reads [`manager.Metrics()`](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.Metrics),
+first available in a stable core release in v0.5.1. The root module and
+`egress` still use only the standard library. To select both stable releases
+in your application, run the following command.
 
 ```sh
-go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0
+go get github.com/andhash/svcframe-runtime@v0.5.1 github.com/andhash/svcframe-runtime/telemetry@v0.2.0
 ```
 
 After importing the packages you use, run `go mod tidy` to record their
-transitive dependencies.
+transitive dependencies. Installing telemetry v0.2.0 alone may select its
+minimum core pseudo-version. If you must keep the core pinned to exactly
+v0.5.0, use telemetry v0.1.0 until you can upgrade both.
 
 ## Trace a retry on loopback
 

@@ -16,7 +16,7 @@ Prometheus и OpenTelemetry подключаются отдельным Go-мо�
 Добавьте зависимость в свой Go-модуль.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.5.0
+go get github.com/andhash/svcframe-runtime@v0.5.1
 ```
 
 Корневой пакет `github.com/andhash/svcframe-runtime` в коде называется
@@ -332,9 +332,10 @@ curl -fsS -H 'Authorization: Bearer reader' http://127.0.0.1:18081/metrics
 
 Вызовите `reg, err := inst.ObserveEgress(manager)` один раз на провайдер.
 После проверки ошибки запланируйте `defer reg.Unregister()`. Сбор охватывает
-также прямые вызовы `manager.Run` и `egress.RunHedged`. Версия v0.2.0
-автоматически подключает [коммит ядра с методом Metrics](https://github.com/andhash/svcframe-runtime/commit/b63eebd77c983ecacca9c2807742609a289ae27a)
-по псевдоверсии Go. Если ядро нужно оставить на v0.5.0, используйте telemetry v0.1.0.
+также прямые вызовы `manager.Run` и `egress.RunHedged`. Начиная с v0.5.1
+метод [`manager.Metrics()`](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.Metrics)
+возвращает сводку без внешних зависимостей. Если ядро нужно оставить
+на v0.5.0, используйте telemetry v0.1.0.
 
 В [таблице метрик](telemetry.md#manager-metrics) приведены имена для обоих
 экспортёров. В Prometheus ищите их по префиксу `svcframe_egress_`.

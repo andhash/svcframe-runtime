@@ -17,7 +17,7 @@ are available in a separate Go module.
 Add the dependency to your Go module. It requires Go 1.26 or later.
 
 ```sh
-go get github.com/andhash/svcframe-runtime@v0.5.0
+go get github.com/andhash/svcframe-runtime@v0.5.1
 ```
 
 | Import path | Go package | Use for |
@@ -125,7 +125,7 @@ exhausted, `Run` returns the last error without waiting for backoff or
 
 ## Limit waiting and shed excess load
 
-In v0.5.0, [admission settings](docs/egress.md#bounded-queues-and-load-shedding)
+Since v0.5.0, [admission settings](docs/egress.md#bounded-queues-and-load-shedding)
 let you cap the FIFO for each destination and across the manager. For example,
 allow up to 16 waiters per host, 100 in total and 75 ms to acquire slots.
 Reclaim destinations after five idle minutes.
@@ -148,19 +148,24 @@ waiting and retain idle destinations.
 
 ## Metrics and tracing
 
+Starting in v0.5.1, [`manager.Metrics()`](https://pkg.go.dev/github.com/andhash/svcframe-runtime/egress#Manager.Metrics)
+returns an aggregate snapshot without any external dependencies. It includes
+breaker states, AIMD limits and adjustments, hedges started and won, separate
+retry and hedge budgets, queue depth, load shedding and idle expiry.
+
 The optional [telemetry module](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry) instruments HTTP handlers,
 outbound operations and individual attempts. It accepts OpenTelemetry
 providers and can expose a [Prometheus scrape handler](https://pkg.go.dev/github.com/andhash/svcframe-runtime/telemetry/prometheus)
-on a route you choose. Install it separately in your application.
+on a route you choose. After installing the core above, add telemetry.
 
 ```sh
 go get github.com/andhash/svcframe-runtime/telemetry@v0.2.0
 ```
 
-Register `inst.ObserveEgress(manager)` once to export AIMD, hedging,
-retry and hedge budgets, queue depth, load shedding and idle expiry.
-Go automatically selects the core [snapshot commit](https://github.com/andhash/svcframe-runtime/commit/b63eebd77c983ecacca9c2807742609a289ae27a)
-required by telemetry v0.2.0.
+Register `inst.ObserveEgress(manager)` once per meter provider to export
+the [manager metrics](docs/telemetry.md#manager-metrics). The snapshot
+includes direct calls to `manager.Run` and `egress.RunHedged`. It omits
+destination names, IP addresses and policy names.
 
 The [loopback example](telemetry/examples/service/main.go) returns a temporary
 error on the first outbound request, retries it and prints the trace.
